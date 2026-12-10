@@ -1,0 +1,281 @@
+---
+title: "IO curves by developmental stage - Human"
+author: "Matthijs Verhoog"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+execute:
+  warning: false
+  message: false
+---
+
+# Overview
+
+Kruskal-Wallis tests, Dunn post-hoc comparisons (Benjamini-Hochberg adjusted) and
+descriptive statistics for five input-output (IO) curve variables, across the four
+slingshot developmental **stages** (stage-labelled cells) and across the four **age
+categories** (all IO cells).
+
+E-states (from `dev_group`): e-states 1 to 4 (3 and 4 are *parallel* terminal fates, not sequential).
+
+## Data provenance
+
+* **`data/Human_io_curve_fits.csv`** - per-cell Hill and linear IO fit parameters from the
+  MATLAB IO-curve fits (`finalfitresultsTable.mat`), keyed by the string `CellSerial`.
+  Columns: `CellSerial`, `cellage`, `celldepth`, `includehillfit`, `includelinfit`,
+  `Rmax`, `R50`, `n`, `slopelinear`.
+* **`Rheobase`, `NrOfApsAt2Rheobase`** - from `data/Human_core_dataset.csv`, joined on
+  `CellSerial`.
+* **Stage labels** - `clustering/results/human_cluster_data.csv` (`dev_group`).
+
+# Setup
+
+```{r setup}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ggplot2)
+library(rstatix)
+
+source(here::here("R", "functions.R"))
+
+# ---- settings ----
+max_cell_depth_um <- 1200   # cells kept: depth below this (µm)
+max_hill_n        <- 9      # Hill fits kept: exponent n below this
+max_hill_rmax     <- 99     # Hill fits kept: Rmax below this (Hz)
+max_hill_r50      <- 999    # Hill fits kept: R50 below this (pA)
+max_range_10_90   <- 5000   # operating ranges kept: below this (pA)
+min_n_cells       <- 5      # minimum cells to run the tests
+sig_digits        <- 6      # significant figures in the written tables
+
+# Stats tables go to one subfolder per type (kruskal, dunn, descriptives).
+out_dir   <- here::here("output", "human_io_curves")
+stat_dirs <- file.path(out_dir, c("kruskal", "dunn", "descriptives"))
+for (d in stat_dirs) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+# Writes a stats table rounded to 6 significant figures, in fixed (non-scientific) notation.
+options(scipen = 999)
+write_stat <- function(df, subdir, var) {
+  num <- vapply(df, is.numeric, logical(1))
+  df[num] <- lapply(df[num], signif, digits = sig_digits)
+  write.csv(df, file.path(out_dir, subdir, paste0(var, ".csv")), row.names = FALSE)
+}
+
+# Stage levels and display labels.
+stage_dev_levels <- c("e-state 1", "e-state 2",
+                      "e-state 3", "e-state 4")
+stage_labels <- c("e-state 1", "e-state 2", "e-state 3", "e-state 4")
+
+# Age-category levels (developmental order).
+agecat_levels <- c("Infancy", "Childhood", "Adolescence", "Adulthood")
+
+# Coerce MATLAB logical/0-1/"true" columns to R logical.
+as_flag <- function(x) {
+  if (is.logical(x)) return(x)
+  if (is.numeric(x)) return(x == 1)
+  tolower(as.character(x)) %in% c("true", "1", "yes")
+}
+```
+
+# Load & join
+
+```{r load-join}
+io_path <- here::here("data", "Human_io_curve_fits.csv")
+if (!file.exists(io_path)) {
+  stop("Missing data/Human_io_curve_fits.csv - export it from MATLAB first ",
+       "(see 'Data provenance' above).")
+}
+
+# IO fit parameters; Rheobase and spike counts are taken from the core dataset below.
+io <- read_csv(io_path, show_col_types = FALSE) |>
+  select(-any_of(c("Rheobase", "NrOfApsAt2Rheobase")))
+
+stages <- read_csv(here::here("clustering", "results", "human_cluster_data.csv"),
+                   show_col_types = FALSE) |>
+  select(CellSerial, dev_group) |>
+  filter(!is.na(dev_group), dev_group %in% stage_dev_levels) |>
+  mutate(stage_code = match(dev_group, stage_dev_levels),
+         stage      = factor(paste("e-state", stage_code), levels = stage_labels))
+
+# Age category, rheobase and spike count from the core human dataset.
+core <- read_csv(here::here("data", "Human_core_dataset.csv"), show_col_types = FALSE) |>
+  select(CellSerial, AgeCat, Rheobase, NrOfApsAt2Rheobase)
+
+# Keeps all IO cells; stage is NA outside the clustering set.
+dat <- io |>
+  left_join(core,   by = "CellSerial") |>
+  left_join(stages, by = "CellSerial") |>
+  mutate(agecat = factor(AgeCat, levels = agecat_levels))
+
+if (sum(!is.na(dat$stage)) == 0) {
+  stop("No cells matched a stage label. Check the CellSerial format in ",
+       "data/Human_io_curve_fits.csv - it must be the string form used in ",
+       "clustering/results/human_cluster_data.csv, not a numeric serial.")
+}
+
+# QC flags.
+dat <- dat |>
+  mutate(
+    depth_ok = celldepth < max_cell_depth_um,
+    hill_ok  = as_flag(includehillfit) & n < max_hill_n & Rmax < max_hill_rmax &
+               R50 < max_hill_r50 & Rmax > 0 & R50 > 0 & n > 0,
+    lin_ok   = as_flag(includelinfit),
+    # Operating range = current spanning 10%-90% of Rmax on the Hill curve.
+    # x(y) = R50 * (y/(Rmax-y))^(1/n); at y = 0.1*Rmax and 0.9*Rmax this reduces to
+    # R50 * (9^(1/n) - 9^(-1/n)), independent of Rmax.
+    Current_Range_10_90 = ifelse(hill_ok, R50 * (9^(1 / n) - 9^(-1 / n)), NA_real_)
+  )
+
+cat("IO cells:", nrow(dat),
+    " | stage-labelled:", sum(!is.na(dat$stage)),
+    " | age-categorised:", sum(!is.na(dat$agecat)), "\n")
+dat |> count(stage,  .drop = FALSE) |> knitr::kable(caption = "Cells per stage")
+dat |> count(agecat, .drop = FALSE) |> knitr::kable(caption = "Cells per age category")
+```
+
+# Per-variable comparison: stage and age category
+
+Each variable is compared across stage and across age category; both result sets go into
+the same stat files, tagged by a `grouping` column (`stage` / `agecat`).
+
+```{r var-specs}
+# The five IO variables, with display label and the QC mask that applies.
+var_specs <- tribble(
+  ~var,                  ~label,                        ~mask,
+  "Rheobase",            "Rheobase (pA)",               "depth",
+  "Rmax",                "Max firing rate (Hz)",        "hill",
+  "slopelinear",         "IO slope (Hz/pA)",            "lin",
+  "NrOfApsAt2Rheobase",  "Spikes at 2x rheobase",       "depth",
+  "Current_Range_10_90", "Operating range 10-90% (pA)", "hill"
+)
+
+# Build the analysis frame for one variable and one grouping column (stage or agecat):
+# apply depth + variable-specific masks, require a non-missing group, drop empty levels.
+get_var_df <- function(spec, group_col) {
+  v    <- spec$var
+  keep <- dat$depth_ok & is.finite(dat[[v]]) & !is.na(dat[[group_col]])
+  if (spec$mask == "hill") keep <- keep & dat$hill_ok
+  if (spec$mask == "lin")  keep <- keep & dat$lin_ok
+  if (v == "Current_Range_10_90") keep <- keep & dat[[v]] > 0 & dat[[v]] < max_range_10_90
+  tibble(
+    CellSerial = dat$CellSerial[keep],
+    group      = droplevels(dat[[group_col]][keep]),
+    value      = dat[[v]][keep]
+  )
+}
+
+# Groupings run for every variable: developmental stage, then age category.
+group_specs <- list(
+  list(key = "stage",  col = "stage",  label = "by stage"),
+  list(key = "agecat", col = "agecat", label = "by age category")
+)
+```
+
+```{r per-variable, results='asis'}
+plotdata <- list()
+for (i in seq_len(nrow(var_specs))) {
+  spec <- var_specs[i, ]
+  cat("\n\n## ", spec$label, "\n\n")
+
+  kw_all <- list(); dunn_all <- list(); desc_all <- list()
+
+  for (g in group_specs) {
+    d <- get_var_df(spec, g$col)
+    cat("\n\n### ", g$label, "\n\n")
+
+    if (nrow(d) < min_n_cells || nlevels(d$group) < 2) {
+      cat("_Insufficient data after QC (n =", nrow(d), ")._\n\n")
+      next
+    }
+
+    kw   <- kruskal_test(d, value ~ group)
+    dunn <- dunn_test(d, value ~ group, p.adjust.method = "BH")
+    desc <- d |>
+      group_by(group) |>
+      summarise(n = dplyr::n(),
+                median = median(value),
+                q25    = quantile(value, 0.25),
+                q75    = quantile(value, 0.75),
+                IQR    = q75 - q25,
+                .groups = "drop")
+
+    kw_all[[g$key]]   <- mutate(kw,   grouping = g$key, .before = 1)
+    dunn_all[[g$key]] <- mutate(dunn, grouping = g$key, .before = 1)
+    desc_all[[g$key]] <- desc |>
+      mutate(group = as.character(group)) |>
+      mutate(grouping = g$key, .before = 1)
+
+    cat(sprintf("**Kruskal-Wallis:** H = %.2f, df = %d, p = %s\n\n",
+                kw$statistic, kw$df, signif(kw$p, 3)))
+    cat(knitr::kable(desc, digits = 3, caption = paste("Descriptives", g$label)),
+        sep = "\n")
+    cat("\n\n")
+    cat(knitr::kable(
+          dunn[, c("group1", "group2", "n1", "n2", "statistic", "p", "p.adj",
+                   "p.adj.signif")],
+          digits = 3, caption = paste("Dunn post-hoc", g$label)), sep = "\n")
+    cat("\n\n")
+
+    # Tidy data for the MATLAB boxplots.
+    plotdata[[paste(spec$var, g$key)]] <- tibble(
+      variable = spec$var, grouping = g$key,
+      group = as.character(d$group), value = d$value)
+  }
+
+  # One file per stat type per variable, stacking stage and age-category rows
+  # (the `grouping` column distinguishes them).
+  write_stat(bind_rows(kw_all),   "kruskal",      spec$var)
+  write_stat(bind_rows(dunn_all), "dunn",         spec$var)
+  write_stat(bind_rows(desc_all), "descriptives", spec$var)
+}
+
+# Tidy data for the MATLAB boxplots.
+readr::write_csv(dplyr::bind_rows(plotdata),
+                 here::here("output", "human_io_curves", "Human_io_curve_boxdata.csv"))
+
+# Per-cell wide data for the combined age/stage panels:
+# one row per cell, each variable set to NA where the cell fails its QC mask; stage is
+# 1-4, NA outside the clustering set.
+panel_mask <- function(v) {
+  m  <- var_specs$mask[var_specs$var == v]
+  ok <- dat$depth_ok & is.finite(dat[[v]])
+  if (m == "hill") ok <- ok & dat$hill_ok
+  if (m == "lin")  ok <- ok & dat$lin_ok
+  if (v == "Current_Range_10_90") ok <- ok & dat[[v]] > 0 & dat[[v]] < max_range_10_90
+  x <- dat[[v]]; x[!ok] <- NA_real_; signif(x, sig_digits)
+}
+io_panels <- tibble(CellSerial = dat$CellSerial,
+                    AgeCat = as.character(dat$agecat),
+                    stage  = dat$stage_code)
+for (v in c("Rheobase", "Rmax", "slopelinear", "Current_Range_10_90", "NrOfApsAt2Rheobase")) {
+  io_panels[[v]] <- panel_mask(v)
+}
+# R50 and the Hill exponent (n), same hill+depth QC as Rmax, so the fitted IO curve
+# y(x) = Rmax * x^n / (R50^n + x^n) can be reconstructed for the curve-panel figure.
+hillok <- dat$hill_ok & dat$depth_ok
+io_panels$R50   <- ifelse(hillok, signif(dat$R50, sig_digits), NA_real_)
+io_panels$HillN <- ifelse(hillok, signif(dat$n,   sig_digits), NA_real_)
+write.csv(dplyr::filter(io_panels, !is.na(AgeCat)),
+          here::here("output", "human_io_curves", "Human_io_curve_panels.csv"), row.names = FALSE, na = "")
+```
+
+# Boxplots (MATLAB)
+
+The per-variable boxplots, by stage and by age category, are made in MATLAB from
+`output/human_io_curves/Human_io_curve_boxdata.csv`, and the combined age and stage panels of five variables
+from `output/human_io_curves/Human_io_curve_panels.csv`.
+
+# Fitted IO-curve panels (MATLAB)
+
+Each cell's fitted Hill curve, grouped by age category (coloured by stage) and by stage,
+with the group mean +/- s.e.m., is plotted in MATLAB from `output/human_io_curves/Human_io_curve_panels.csv`.
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

@@ -1,0 +1,438 @@
+---
+title: "Rheobase - Mouse (Core)"
+author:
+  - name: "Matthijs Verhoog"
+    affiliations:
+      - "Division of Cell Biology, Department of Human Biology, University of Cape Town"
+      - "Neuroscience Institute, University of Cape Town"
+  - name: "Jared Tavares"
+    affiliations: "Department of Statistics, University of Cape Town"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+params:
+  run_cv: true
+execute:
+  warning: false
+  message: false
+---
+
+# Setup
+
+```{r setup}
+library(glmmTMB)
+library(splines)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(DHARMa)
+
+source(here::here("R", "functions.R"))
+source(here::here("R", "age_grids.R"))
+
+feature_name <- "rheobase"
+var_label    <- "Rheobase (pA)"
+
+# ---- settings ----
+n_sim_dharma  <- 1000   # simulated data sets for the DHARMa residual checks
+z95           <- 1.96   # normal quantile for the 95% confidence bands
+zoom_age_min  <- 6      # days, start of the zoomed trajectory plot
+zoom_age_max  <- 65     # days, end of the zoomed trajectory plot
+```
+
+# Load & prepare data
+
+## Core dataset (temporal cortex)
+
+```{r load-mouse}
+dat_orig <- load_mouse_core("Rheobase")
+
+mouse_prep <- prep_for_modelling(dat_orig, var_scale_factor = 100, species = "mouse")
+dat_m <- mouse_prep$dat
+sf_m  <- mouse_prep$sf
+
+# Response on the log scale
+dat_m$var_to_fit <- dat_m$log_var
+
+cat("Core dataset (Temporal cortex): n =", nrow(dat_m), "cells from",
+    length(unique(dat_m$SubjectSerial)), "subjects\n")
+cat("Age range:", round(range(dat_m$Age), 2), "days\n")
+```
+
+```{r explore-mouse}
+hist(dat_m$var_name, main = "Raw Rheobase",  xlab = "Rheobase (pA)")
+hist(dat_m$log_var,  main = "log(Rheobase)", xlab = "log(Rheobase)")
+plot(dat_m$log_var ~ dat_m$age_scaled,
+     pch = 16, col = rgb(0, 0, 0, 0.3),
+     xlab = "Age / 10", ylab = "log(Rheobase)",
+     main = "log(Rheobase) vs scaled age - temporal cortex")
+```
+
+---
+
+# Stepwise model building
+
+## Step 1: Age shape
+
+> Compare linear age with natural splines (2 and 3 df), each with a subject random intercept.
+
+```{r m-step1-base}
+m_m0 <- glmmTMB(var_to_fit ~ age_scaled         + (1 | SubjectSerial),
+                 data = dat_m, family = t_family())
+summary(m_m0)
+
+m_m1 <- glmmTMB(var_to_fit ~ ns(age_scaled, 2)  + (1 | SubjectSerial),
+                 data = dat_m, family = t_family())
+summary(m_m1)
+
+m_m2 <- glmmTMB(var_to_fit ~ ns(age_scaled, 3)  + (1 | SubjectSerial),
+                 data = dat_m, family = t_family())
+summary(m_m2)
+
+anova(m_m0, m_m1)
+anova(m_m1, m_m2)
+anova(m_m0, m_m2)
+```
+
+> **Decision**: Select the age shape by AIC and likelihood-ratio tests.
+
+```{r m-step1-select}
+m_best <- m_m2
+```
+
+## Step 2: Soma depth
+
+> Test whether soma depth, as a continuous covariate, improves the model, using the cells
+> with a recorded soma depth.
+
+```{r m-step2-somadepth}
+cat("SomaDepth: n =", sum(!is.na(dat_m$SomaDepth)), "non-missing out of", nrow(dat_m), "\n")
+cat("SomaDepth range:", round(range(dat_m$SomaDepth, na.rm = TRUE), 1), "µm\n")
+
+dat_sd <- dat_m |> filter(!is.na(SomaDepth)) |> droplevels()
+cat("Working dataset for SomaDepth test: n =", nrow(dat_sd), "\n")
+
+# Refit the current model on the same cells, so the two fits can be compared
+m_sd_base <- update(m_best, data = dat_sd)
+summary(m_sd_base)
+
+m_sd <- update(m_sd_base, . ~ . + soma_depth_scaled)
+summary(m_sd)
+
+anova(m_sd_base, m_sd)
+
+# Age-model residuals against soma depth
+dat_sd$resid_age <- residuals(m_sd_base)
+plot(dat_sd$resid_age ~ dat_sd$SomaDepth,
+     pch = 16, col = rgb(0, 0, 0, 0.3),
+     xlab = "SomaDepth (µm)", ylab = "Residual (age-only model)",
+     main = "SomaDepth vs age-adjusted residuals")
+abline(lm(resid_age ~ SomaDepth, data = dat_sd), col = "red", lwd = 2)
+```
+
+> **Decision**: Soma depth is not added to the model.
+
+```{r m-step2-select}
+# Soma depth is not added; m_best is unchanged.
+```
+
+## Step 3: Dispersion
+
+> Test whether residual variance changes with age, with a linear or a 2-df spline dispersion term.
+
+```{r m-step3-disp}
+m_disp1 <- update(m_best, dispformula = ~ age_scaled)
+summary(m_disp1)
+
+m_disp2 <- update(m_best, dispformula = ~ ns(age_scaled, 2))
+summary(m_disp2)
+
+anova(m_best,  m_disp1)
+anova(m_disp1, m_disp2)
+anova(m_best,  m_disp2)
+```
+
+> **Decision**: Select the dispersion term by AIC and likelihood-ratio tests.
+
+```{r m-step3-select}
+m_best <- m_disp2
+```
+
+---
+
+# Core model
+
+> Summarise the selected model, check its residuals with DHARMa, save the model and its
+> bundle, and run the joint Wald test of the age effect.
+
+```{r core-summary-and-diagnostics}
+cat("=== Core model (Temporal cortex) ===\n")
+summary(m_best)
+
+res_core <- simulateResiduals(m_best, n = n_sim_dharma)
+plot(res_core)
+
+save_model(m_best, feature_name, "mouse_core.rds")
+save_model_bundle(
+  model          = m_best,
+  dat            = dat_m,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "mouse_core_bundle.rds",
+  sf             = sf_m,
+  species        = "mouse",
+  back_transform = "exp"
+)
+
+# Joint Wald test of the age effect at median soma depth (see age_wald_rows()).
+age_rows <- age_wald_rows(m_best, dat_m, feature_name, scale = "log")
+print(age_rows)
+```
+
+## Core trajectory
+
+> Predict the population age trajectory (without random effects) with its 95% confidence band.
+
+```{r core-fig}
+age_grid <- age_grid_mouse
+
+newdata_core <- data.frame(
+  age_scaled    = age_grid,
+  SubjectSerial = NA
+)
+
+preds_core <- predict(m_best, newdata = newdata_core,
+                       re.form = NA, se.fit = TRUE)
+
+newdata_core$fit     <- preds_core$fit
+newdata_core$ci_low  <- preds_core$fit - z95 * preds_core$se.fit
+newdata_core$ci_high <- preds_core$fit + z95 * preds_core$se.fit
+newdata_core$Age     <- newdata_core$age_scaled * sf_m$age_scale_factor
+
+# Fitted scale
+p_core_fitted <- ggplot() +
+  geom_point(data = dat_m, aes(x = Age, y = var_to_fit),
+             alpha = 0.2, size = 2, colour = "steelblue") +
+  geom_line(data = newdata_core, aes(x = Age, y = fit),
+            linewidth = 1, colour = "black") +
+  geom_ribbon(data = newdata_core, aes(x = Age, ymin = ci_low, ymax = ci_high),
+              alpha = 0.15) +
+  labs(x = "Age (days)", y = "log(Rheobase)",
+       title = "Mouse Rheobase developmental trajectory (fitted scale)",
+       subtitle = "temporal cortex") +
+  theme_publication()
+
+print(p_core_fitted)
+
+# Original scale
+newdata_core$fit_orig     <- exp(newdata_core$fit)
+newdata_core$ci_low_orig  <- exp(newdata_core$ci_low)
+newdata_core$ci_high_orig <- exp(newdata_core$ci_high)
+
+p_core_orig <- ggplot() +
+  geom_point(data = dat_m, aes(x = Age, y = var_name),
+             alpha = 0.2, size = 2, colour = "steelblue") +
+  geom_line(data = newdata_core, aes(x = Age, y = fit_orig),
+            linewidth = 1, colour = "black") +
+  geom_ribbon(data = newdata_core,
+              aes(x = Age, ymin = ci_low_orig, ymax = ci_high_orig),
+              alpha = 0.15) +
+  labs(x = "Age (days)", y = var_label,
+       title = "Mouse Rheobase developmental trajectory (original scale)",
+       subtitle = "temporal cortex") +
+  theme_publication()
+
+print(p_core_orig)
+
+# Trajectory zoomed to P6-P65 (original scale)
+newdata_core_p6 <- subset(newdata_core, Age >= zoom_age_min & Age <= zoom_age_max)
+
+p_p6_zoom <- ggplot() +
+  geom_point(data = subset(dat_m, Age >= zoom_age_min & Age <= zoom_age_max),
+             aes(x = Age, y = var_name),
+             alpha = 0.2, size = 2, colour = "steelblue") +
+  geom_line(data = newdata_core_p6, aes(x = Age, y = fit_orig),
+            linewidth = 1, colour = "black") +
+  geom_ribbon(data = newdata_core_p6,
+              aes(x = Age, ymin = ci_low_orig, ymax = ci_high_orig),
+              alpha = 0.15) +
+  labs(x = "Age (days)", y = var_label,
+       title = paste(var_label, "- core trajectory (P6+ range, original scale)")) +
+  theme_publication()
+print(p_p6_zoom)
+```
+
+---
+
+# Leave-one-subject-out cross-validation (LOO-CV)
+
+> For each subject, refit the core model on the other subjects and predict the held-out
+> subject's cells at population level. Report RMSE and R² and save the per-fold trajectories.
+
+```{r cv-setup}
+run_cv <- params$run_cv
+
+# Spline knots at their full-data positions, so every fold uses the same basis
+ns_full      <- ns(dat_m$age_scaled, df = 3)
+knots_fixed  <- attr(ns_full, "knots")
+bknots_fixed <- attr(ns_full, "Boundary.knots")
+
+loo_formula <- var_to_fit ~
+  ns(age_scaled, knots = knots_fixed, Boundary.knots = bknots_fixed) +
+  (1 | SubjectSerial)
+```
+
+```{r loo-cv}
+#| eval: !expr run_cv
+subjects    <- unique(dat_m$SubjectSerial)
+loo_preds   <- vector("list", length(subjects))
+curve_preds <- vector("list", length(subjects))
+
+for (i in seq_along(subjects)) {
+  subj      <- subjects[i]
+  dat_train <- dat_m[dat_m$SubjectSerial != subj, ]
+  dat_test  <- dat_m[dat_m$SubjectSerial == subj, ]
+
+  fit_loo <- tryCatch(
+    glmmTMB(loo_formula,
+            dispformula = ~ ns(age_scaled, 2),
+            data = dat_train, family = t_family()),
+    error = function(e) NULL
+  )
+
+  # Keep the fold only if its fit is at a proper optimum (see loo_fold_rule())
+  fit_loo <- loo_fold_rule(fit_loo)
+  if (!is.null(fit_loo)) {
+    pred_val <- predict(fit_loo, newdata = dat_test, re.form = NA,
+                        allow.new.levels = TRUE)
+    loo_preds[[i]] <- data.frame(
+      SubjectSerial  = subj,
+      Age            = dat_test$Age,
+      observed       = dat_test$var_to_fit,
+      predicted      = pred_val
+    )
+
+    nd_curve <- data.frame(age_scaled = age_grid, SubjectSerial = NA)
+    nd_curve$fit      <- predict(fit_loo, newdata = nd_curve, re.form = NA,
+                                 allow.new.levels = TRUE)
+    nd_curve$Age      <- nd_curve$age_scaled * sf_m$age_scale_factor
+    nd_curve$left_out <- as.character(subj)
+    curve_preds[[i]]  <- nd_curve[, c("age_scaled", "fit", "Age", "left_out")]
+  }
+}
+
+loo_df   <- bind_rows(loo_preds)
+curve_df <- bind_rows(curve_preds)
+loo_df$residual <- loo_df$observed - loo_df$predicted
+
+rmse_val  <- sqrt(mean((loo_df$observed      - loo_df$predicted)^2))
+r2_val    <- cor(loo_df$observed,  loo_df$predicted)^2
+cat("LOO-CV (fitted scale): RMSE =", round(rmse_val, 4),
+    " R² =",  round(r2_val, 4), "\n")
+
+loo_stats <- data.frame(
+  scale      = "fitted",
+  rmse       = rmse_val,
+  r2         = r2_val,
+  n_cells    = nrow(loo_df),                          # cells predicted (excluded folds not counted)
+  n_subjects = length(unique(loo_df$SubjectSerial)),  # subjects predicted
+  n_cells_dataset    = length(unique(dat_m$CellSerial)),
+  n_subjects_dataset = length(unique(dat_m$SubjectSerial))
+)
+
+loo_out_dir <- here::here("models", feature_name)
+if (!dir.exists(loo_out_dir)) dir.create(loo_out_dir, recursive = TRUE)
+saveRDS(
+  list(
+    loo_df   = loo_df,       # observed vs predicted (fitted scale) per cell
+    curve_df = curve_df,     # per-fold curve predictions (fitted scale)
+    stats    = loo_stats
+  ),
+  file.path(loo_out_dir, "mouse_core_loo_cv_data.rds")
+)
+loo_stats$scale <- "log"
+loo_stats$feature <- feature_name
+write.csv(loo_stats,
+          here::here("output", "loo", paste0(feature_name, "_mouse.csv")),
+          row.names = FALSE)
+```
+
+```{r loo-cv-plot}
+#| eval: !expr run_cv
+p_loo <- ggplot(loo_df, aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.3, size = 2) +
+  geom_abline(slope = 1, intercept = 0, colour = "red", linewidth = 0.7) +
+  labs(x = "Observed log(Rheobase)", y = "Predicted log(Rheobase)",
+       title = "LOO-CV: observed vs predicted (fitted scale)") +
+  theme_publication()
+
+print(p_loo)
+```
+
+```{r loo-cv-plot-residuals}
+#| eval: !expr run_cv
+p_loo_resid <- ggplot(loo_df, aes(x = Age, y = residual)) +
+  geom_point(alpha = 0.3, size = 1.5, colour = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +
+  geom_smooth(method = "loess", se = TRUE, colour = "darkred", linewidth = 0.7) +
+  labs(x = "Age (days)", y = "Residual (observed - predicted)",
+       title = "LOO-CV residuals by age") +
+  theme_publication()
+
+print(p_loo_resid)
+```
+
+
+---
+
+# Summary output
+
+> Write the fixed, random and dispersion parameters, with the age Wald test, to `output/`.
+
+```{r summary-csv}
+
+# Write numbers without scientific notation
+old_scipen <- getOption("scipen")
+options(scipen = 999)
+core_fixed <- broom.mixed::tidy(m_best, effects = "fixed", conf.int = TRUE) |>
+  mutate(component = "fixed")
+
+core_ran <- broom.mixed::tidy(m_best, effects = "ran_pars") |>
+  mutate(component = "random")
+
+core_disp <- tryCatch({
+  disp_coefs <- summary(m_best)$coefficients$disp
+  data.frame(
+    effect    = "fixed",
+    component = "dispersion",
+    term      = rownames(disp_coefs),
+    estimate  = disp_coefs[, "Estimate"],
+    std.error = disp_coefs[, "Std. Error"],
+    statistic = disp_coefs[, "z value"],
+    p.value   = disp_coefs[, "Pr(>|z|)"],
+    row.names = NULL
+  )
+}, error = function(e) NULL)
+
+core_params <- dplyr::bind_rows(core_fixed, core_ran, core_disp) |>
+  mutate(feature = feature_name, scale = "log")
+core_params <- dplyr::bind_rows(core_params, age_rows)
+write.csv(core_params,
+          here::here("output", "mouse_core_parameters", paste0(feature_name, ".csv")),
+          row.names = FALSE)
+cat("Saved mouse core parameters\n")
+
+options(scipen = old_scipen)
+print(core_params)
+```
+
+---
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

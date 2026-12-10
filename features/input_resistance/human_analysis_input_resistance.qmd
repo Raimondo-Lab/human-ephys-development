@@ -1,0 +1,1033 @@
+---
+title: "Input Resistance (Ri) - Human"
+author:
+  - name: "Matthijs Verhoog"
+    affiliations:
+      - "Division of Cell Biology, Department of Human Biology, University of Cape Town"
+      - "Neuroscience Institute, University of Cape Town"
+  - name: "Jared Tavares"
+    affiliations: "Department of Statistics, University of Cape Town"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+params:
+  run_cv: true
+execute:
+  warning: false
+  message: false
+---
+
+# Setup
+
+```{r setup}
+library(glmmTMB)
+library(splines)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(DHARMa)
+library(gamlss)
+library(sjPlot)
+library(emmeans)
+
+source(here::here("R", "functions.R"))
+source(here::here("R", "age_grids.R"))
+source(here::here("R", "get_predictions.R"))
+
+feature_name <- "input_resistance"
+var_label    <- "Input Resistance (MOhm)"
+
+# ---- settings ----
+max_soma_depth_um <- 1500  # cells deeper than this soma depth (µm) are excluded
+n_sim_dharma      <- 1000  # simulated data sets for the DHARMa residual checks
+z95               <- 1.96  # normal quantile for 95% confidence intervals
+```
+
+# Load & prepare data
+
+## Core dataset (temporal cortex)
+
+> Loads the human core dataset, sets the modelled response and drops cells deeper than 1500 µm.
+
+```{r load-human}
+dat_orig <- load_human("Ri")
+
+human_prep <- prep_for_modelling(dat_orig, var_scale_factor = 100, species = "human")
+dat_h <- human_prep$dat
+sf_h  <- human_prep$sf
+
+# The response is log(Ri)
+dat_h$var_to_fit <- dat_h$log_var
+
+# Exclude cells deeper than 1500 µm
+dat_h <- subset(dat_h, SomaDepth <= max_soma_depth_um)
+
+cat("Core dataset: n =", nrow(dat_h), "cells from",
+    length(unique(dat_h$SubjectSerial)), "subjects\n")
+cat("BrainArea:", paste(levels(dat_h$BrainArea), collapse = ", "), "\n")
+cat("Age range:", round(range(dat_h$Age), 2), "\n")
+cat("SomaDepth NAs:", sum(is.na(dat_h$SomaDepth)), "\n")
+```
+
+```{r explore-human}
+hist(dat_h$var_name, main = "Raw Ri", xlab = "Ri (MOhm)")
+hist(dat_h$log_var, main = "log(Ri)", xlab = "log(Ri)")
+plot(dat_h$log_var ~ dat_h$age_scaled, xlab = "Age / 10", ylab = "log(Ri)")
+```
+
+# Human - Stepwise model building
+
+> Each step fits candidate models, compares them by likelihood-ratio test and AIC, and keeps
+> the selected model as `h_best`.
+
+## Step 1: Base model - Age shape
+
+> Compares linear age with natural splines of age (2 and 3 df), each with a subject random
+> intercept (glmmTMB, t family).
+
+```{r h-step1-base}
+h_m0 <- glmmTMB(var_to_fit ~ age_scaled         + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+summary(h_m0)
+
+h_m1 <- glmmTMB(var_to_fit ~ ns(age_scaled, 2)  + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+summary(h_m1)
+
+h_m2 <- glmmTMB(var_to_fit ~ ns(age_scaled, 3)  + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+summary(h_m2)
+
+anova(h_m0, h_m1)
+anova(h_m1, h_m2)
+anova(h_m0, h_m2)
+```
+
+```{r h-step1-select}
+h_best <- h_m1
+```
+
+## Step 2: Fixed factor - Soma depth
+
+> Adds soma depth as a main effect, then as an interaction with the age term.
+
+```{r h-step2-depth}
+h_m3 <- update(h_best, . ~ . + soma_depth_scaled)
+summary(h_m3)
+
+h_m3.1 <- update(h_best, . ~ . -ns(age_scaled, 2) + ns(age_scaled, 2)*soma_depth_scaled)
+summary(h_m3.1)
+
+anova(h_best, h_m3)
+anova(h_m3, h_m3.1)
+```
+
+```{r h-step2-select}
+h_best <- h_m3
+```
+
+## Step 3: Fixed factor - Sex
+
+> Adds sex as a main effect, then as an interaction with the age term.
+
+```{r h-step3-sex}
+h_m4 <- update(h_best, . ~ . + Sex)
+summary(h_m4)
+
+h_m4.1 <- update(h_best, . ~ . -ns(age_scaled, 2) + ns(age_scaled, 2)*Sex)
+summary(h_m4.1)
+
+anova(h_best, h_m4)
+anova(h_m4, h_m4.1)
+```
+
+```{r h-step3-select}
+h_best <- h_best
+```
+
+## Step 4: Dispersion models
+
+> Adds a linear or a 2-df spline age term to the dispersion model.
+
+```{r h-step4-dispersion}
+h_disp1 <- update(h_best, dispformula = ~ age_scaled)
+summary(h_disp1)
+
+h_disp2 <- update(h_best, dispformula = ~ ns(age_scaled, 2))
+summary(h_disp2)
+
+anova(h_best,  h_disp1)
+anova(h_disp1, h_disp2)
+anova(h_best, h_disp2)
+```
+
+```{r h-step4-select}
+h_best <- h_disp1
+```
+
+# Core model
+
+> Summarises `h_best`, checks its residuals with DHARMa, saves the model and its bundle, and
+> runs the joint Wald test of the age effect.
+
+```{r final-summary-and-diagnostics}
+cat("=== Core model (temporal cortex) ===\n")
+summary(h_best)
+
+res_core <- simulateResiduals(h_best, n = n_sim_dharma)
+plot(res_core)
+
+save_model(h_best, feature_name, "human_core.rds")
+save_model_bundle(
+  model          = h_best,
+  dat            = dat_h,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "human_core_bundle.rds",
+  sf             = sf_h,
+  species        = "human",
+  back_transform = "exp"
+)
+
+# Joint Wald test of the age effect at median soma depth (see age_wald_rows()).
+age_rows <- age_wald_rows(h_best, dat_h, feature_name, scale = "log")
+print(age_rows)
+```
+
+## Trajectories
+
+> Predicts the population age trajectory at median soma depth with its 95% confidence band.
+
+```{r final-fit}
+
+# EMMs at median soma depth via sjPlot; factors not named in `terms` are averaged
+# with equal weights.
+best_model <- h_best
+age_grid <- age_grid_human
+depth_median_scaled <- median(dat_h$soma_depth_scaled)
+
+pred.emm <- sjPlot::get_model_data(
+  best_model, type = "emm",
+  terms = c("age_scaled [all]",
+            paste0("soma_depth_scaled [", depth_median_scaled, "]"))
+)
+
+interpolated <- interpolate_and_transform_antilog(
+  pred.emm, age_scale_factor = sf_h$age_scale_factor,
+  model = best_model, age_grid = age_grid
+)
+
+pred_core_df <- data.frame(
+  Age     = interpolated$age,
+  fit     = interpolated$mean_pred,
+  ci_low  = interpolated$lower_ci,
+  ci_high = interpolated$upper_ci
+)
+
+# Fitted scale
+p_core_fitted <- ggplot() +
+  geom_point(data = dat_h, aes(x = Age, y = var_to_fit),
+             colour = "steelblue", alpha = 0.3, size = 2) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_core_df, aes(x = Age, ymin = ci_low, ymax = ci_high),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = "log(Ri)",
+       title = "Core model: input resistance vs age (fitted scale)") +
+  theme_publication()
+
+print(p_core_fitted)
+
+# Original scale
+pred_core_df$fit_orig     <- log_to_original_mean(pred_core_df$fit)
+pred_core_df$ci_low_orig  <- log_to_original_mean(pred_core_df$ci_low)
+pred_core_df$ci_high_orig <- log_to_original_mean(pred_core_df$ci_high)
+
+p_core_orig <- ggplot() +
+  geom_point(data = dat_h, aes(x = Age, y = var_name),
+             colour = "steelblue", alpha = 0.3, size = 2) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit_orig), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_core_df,
+              aes(x = Age, ymin = ci_low_orig, ymax = ci_high_orig),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = var_label,
+       title = "Core model: input resistance vs age (original scale)") +
+  theme_publication() +
+  scale_x_continuous(limits = c(0, 55), expand = c(0, 0))
+
+print(p_core_orig)
+```
+
+## Partial effects
+
+### Soma depth
+
+> Predicts the response across soma depth at median age.
+
+```{r final-fig-depth}
+soma_grid <- seq(min(dat_h$soma_depth_scaled),
+                 max(dat_h$soma_depth_scaled), length.out = 100)
+
+newdata_depth <- data.frame(
+  soma_depth_scaled = soma_grid,
+  age_scaled        = median(dat_h$age_scaled)
+)
+
+preds_depth <- predict(h_best, newdata = newdata_depth,
+                       re.form = NA, se.fit = TRUE)
+
+depth_df <- data.frame(
+  soma_depth = soma_grid * sf_h$soma_depth_scale_factor,
+  fit        = preds_depth$fit,
+  ci_low     = preds_depth$fit - z95 * preds_depth$se.fit,
+  ci_high    = preds_depth$fit + z95 * preds_depth$se.fit
+)
+
+p_depth <- ggplot() +
+  geom_point(data = dat_h, aes(x = SomaDepth, y = var_to_fit),
+             alpha = 0.3, size = 1) +
+  geom_line(data = depth_df, aes(x = soma_depth, y = fit), colour = "red") +
+  geom_ribbon(data = depth_df,
+              aes(x = soma_depth, ymin = ci_low, ymax = ci_high),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Soma Depth (um)", y = "log(Ri)",
+       title = "Partial effect of soma depth (age at median)") +
+  theme_publication()
+
+print(p_depth)
+```
+
+### Layers
+
+> Predicts the age trajectory at soma depths of 400, 700, 1000 and 1300 µm (L2, L3A, L3B
+> and L3C).
+
+```{r final-sublayers}
+# EMMs at each sublayer depth (µm); unnamed factors are averaged with equal weights.
+layer_depths <- c(L2 = 400, L3A = 700, L3B = 1000, L3C = 1300)
+
+layer_preds <- lapply(names(layer_depths), function(lyr) {
+  depth_scaled <- layer_depths[[lyr]] / sf_h$soma_depth_scale_factor
+
+  pred.emm <- sjPlot::get_model_data(
+    best_model, type = "emm",
+    terms = c("age_scaled [all]",
+              paste0("soma_depth_scaled [", depth_scaled, "]"))
+  )
+  interp <- interpolate_and_transform_antilog(
+    pred.emm, age_scale_factor = sf_h$age_scale_factor,
+    model = best_model, age_grid = age_grid,
+    depth = layer_depths[[lyr]], layer = lyr
+  )
+
+  data.frame(
+    Age     = interp$age,
+    fit     = interp$mean_pred,
+    ci_low  = interp$lower_ci,
+    ci_high = interp$upper_ci,
+    layer   = lyr
+  )
+}) |> do.call(what = rbind)
+
+layer_preds$layer <- factor(layer_preds$layer,
+                            levels = c("L2", "L3A", "L3B", "L3C"))
+
+layer_colours <- c(L2 = "green4", L3A = "blue", L3B = "purple", L3C = "red")
+
+# Fitted scale
+p_layers_fitted <- ggplot(layer_preds, aes(x = Age, y = fit, colour = layer, fill = layer)) +
+  geom_line(linewidth = 0.8) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, colour = NA) +
+  scale_colour_manual(name = "Layer", values = layer_colours) +
+  scale_fill_manual(name = "Layer", values = layer_colours) +
+  labs(x = "Age (years)", y = "log(Ri)",
+       title = "Sublayer predictions (fitted scale)") +
+  theme_publication()
+
+print(p_layers_fitted)
+
+# Original scale
+layer_preds$fit_orig     <- log_to_original_mean(layer_preds$fit)
+layer_preds$ci_low_orig  <- log_to_original_mean(layer_preds$ci_low)
+layer_preds$ci_high_orig <- log_to_original_mean(layer_preds$ci_high)
+
+p_layers_orig <- ggplot(layer_preds, aes(x = Age, y = fit_orig, colour = layer, fill = layer)) +
+  geom_line(linewidth = 0.8) +
+  geom_ribbon(aes(ymin = ci_low_orig, ymax = ci_high_orig), alpha = 0.15, colour = NA) +
+  scale_colour_manual(name = "Layer", values = layer_colours) +
+  scale_fill_manual(name = "Layer", values = layer_colours) +
+  labs(x = "Age (years)", y = var_label,
+       title = "Sublayer predictions (original scale)") +
+  theme_publication()
+
+print(p_layers_orig)
+```
+
+### Sex
+
+> Refits `h_best` with sex as a main effect and predicts the age trajectory of each sex at
+> median soma depth.
+
+```{r final-sex}
+best_model_with_sex <- update(h_best, . ~ . + Sex)
+summary(best_model_with_sex)
+
+# EMMs for each sex at median soma depth; unnamed factors are averaged with equal weights.
+depth_median_scaled <- median(dat_h$soma_depth_scaled)
+
+sex_preds <- lapply(c("F", "M"), function(s) {
+  pred.emm <- sjPlot::get_model_data(
+    best_model_with_sex, type = "emm",
+    terms = c("age_scaled [all]",
+              paste0("soma_depth_scaled [", depth_median_scaled, "]"),
+              paste0("Sex [", s, "]"))
+  )
+  interp <- interpolate_and_transform_antilog(
+    pred.emm, age_scale_factor = sf_h$age_scale_factor,
+    model = best_model_with_sex, age_grid = age_grid, sex = s
+  )
+
+  data.frame(
+    Age     = interp$age,
+    fit     = interp$mean_pred,
+    ci_low  = interp$lower_ci,
+    ci_high = interp$upper_ci,
+    Sex     = s
+  )
+}) |> do.call(what = rbind)
+
+sex_colours <- c("F" = "red", "M" = "blue")
+sex_labels  <- c("F" = "Female", "M" = "Male")
+
+# Fitted scale
+p_sex_fitted <- ggplot(sex_preds, aes(x = Age, y = fit, colour = Sex, fill = Sex)) +
+  geom_line(linewidth = 0.8) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, colour = NA) +
+  scale_colour_manual(values = sex_colours, labels = sex_labels) +
+  scale_fill_manual(values = sex_colours, labels = sex_labels) +
+  labs(x = "Age (years)", y = "log(Ri)",
+       title = "Sex-specific predictions (fitted scale)") +
+  theme_publication()
+
+print(p_sex_fitted)
+
+# Original scale
+sex_preds$fit_orig     <- log_to_original_mean(sex_preds$fit)
+sex_preds$ci_low_orig  <- log_to_original_mean(sex_preds$ci_low)
+sex_preds$ci_high_orig <- log_to_original_mean(sex_preds$ci_high)
+
+p_sex_orig <- ggplot(sex_preds, aes(x = Age, y = fit_orig, colour = Sex, fill = Sex)) +
+  geom_line(linewidth = 0.8) +
+  geom_ribbon(aes(ymin = ci_low_orig, ymax = ci_high_orig), alpha = 0.15, colour = NA) +
+  scale_colour_manual(values = sex_colours, labels = sex_labels) +
+  scale_fill_manual(values = sex_colours, labels = sex_labels) +
+  labs(x = "Age (years)", y = var_label,
+       title = "Sex-specific predictions (original scale)") +
+  theme_publication()
+
+print(p_sex_orig)
+
+# Save model and bundle (input to the bootstrap `sex` variant)
+save_model(best_model_with_sex, feature_name, "human_core_sex.rds")
+save_model_bundle(
+  model          = best_model_with_sex,
+  dat            = dat_h,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "human_core_sex_bundle.rds",
+  sf             = sf_h,
+  species        = "human",
+  back_transform = "exp"
+)
+```
+
+# Additional analysis 1: Leave-one-subject-out cross-validation
+
+> For each subject, refits the core model on the other subjects and predicts the held-out
+> subject's cells from age and soma depth (population level, without random effects). Reports
+> RMSE and R² on the fitted (log) scale, and the per-fold age trajectories at median soma depth.
+
+```{r loo-cv}
+#| eval: !expr params$run_cv
+subjects <- unique(dat_h$SubjectSerial)
+cat("LOO-CV across", length(subjects), "subjects\n")
+
+# Spline knots from the full dataset, so every fold uses the same basis
+full_basis   <- ns(dat_h$age_scaled, df = 2)
+knots_age    <- attr(full_basis, "knots")
+bknots_age   <- attr(full_basis, "Boundary.knots")
+
+# Median soma depth for the per-fold trajectories
+depth_median_loo <- median(dat_h$soma_depth_scaled)
+
+loo_results <- lapply(seq_along(subjects), function(i) {
+  subj <- subjects[i]
+  dat_train <- dat_h |> filter(SubjectSerial != subj)
+  dat_test  <- dat_h |> filter(SubjectSerial == subj)
+
+  # Refit the core model without the held-out subject
+  m_loo <- tryCatch(
+    glmmTMB(var_to_fit ~ ns(age_scaled, knots = knots_age, Boundary.knots = bknots_age) +
+            soma_depth_scaled + (1 | SubjectSerial),
+            dispformula = ~ age_scaled,
+            data = dat_train, family = t_family()),
+    error = function(e) NULL
+  )
+
+  # Keep the fold only if its fit is at a proper optimum (see loo_fold_rule())
+  m_loo <- loo_fold_rule(m_loo)
+  if (is.null(m_loo)) return(NULL)
+
+  pred <- predict(m_loo, newdata = dat_test, re.form = NA, se.fit = TRUE)
+
+  newdata_loo_fold <- data.frame(
+    age_scaled        = age_grid,
+    soma_depth_scaled = depth_median_loo
+  )
+  curve_pred <- predict(m_loo, newdata = newdata_loo_fold, re.form = NA)
+
+  list(
+    cells = data.frame(
+      SubjectSerial  = subj,
+      Age            = dat_test$Age,
+      Depth          = dat_test$SomaDepth,
+      observed       = dat_test$var_to_fit,
+      predicted      = pred$fit,
+      pred_se        = pred$se.fit
+    ),
+    curve = data.frame(
+      age_scaled = age_grid,
+      fit        = as.numeric(curve_pred),
+      Age        = age_grid * sf_h$age_scale_factor,
+      left_out   = as.character(subj)
+    )
+  )
+})
+
+loo_df   <- bind_rows(lapply(loo_results, `[[`, "cells"))
+curve_df <- bind_rows(lapply(loo_results, `[[`, "curve"))
+loo_df$residual <- loo_df$observed - loo_df$predicted
+
+# Summary statistics
+rmse_log  <- sqrt(mean(loo_df$residual^2))
+r2_log    <- cor(loo_df$observed, loo_df$predicted)^2
+
+cat("\n--- LOO-CV results (fitted / log scale) ---\n")
+cat("RMSE:", round(rmse_log, 4), "\n")
+cat("R²:  ", round(r2_log, 4), "\n")
+
+loo_stats <- data.frame(
+  scale      = "fitted",
+  rmse       = rmse_log,
+  r2         = r2_log,
+  n_cells    = nrow(loo_df),                          # cells predicted (excluded folds left out)
+  n_subjects = length(unique(loo_df$SubjectSerial)),  # subjects predicted
+  n_cells_dataset    = length(unique(dat_h$CellSerial)),
+  n_subjects_dataset = length(unique(dat_h$SubjectSerial))
+)
+
+loo_out_dir <- here::here("models", feature_name)
+if (!dir.exists(loo_out_dir)) dir.create(loo_out_dir, recursive = TRUE)
+saveRDS(
+  list(
+    loo_df   = loo_df,    # observed vs predicted (fitted scale) per cell
+    curve_df = curve_df,  # per-fold curve predictions (fitted scale)
+    stats    = loo_stats
+  ),
+  file.path(loo_out_dir, "human_core_loo_cv_data.rds")
+)
+
+loo_stats$scale <- "log"
+loo_stats$feature <- feature_name
+write.csv(loo_stats,
+          here::here("output", "loo", paste0(feature_name, "_human.csv")),
+          row.names = FALSE)
+```
+
+```{r loo-cv-plots}
+#| eval: !expr params$run_cv
+p_loo <- ggplot(loo_df, aes(x = predicted, y = observed)) +
+  geom_point(alpha = 0.3, size = 1.5, colour = "steelblue") +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", colour = "red") +
+  labs(x = "Predicted log(Ri)", y = "Observed log(Ri)",
+       title = "LOO-CV: observed vs predicted (log scale)",
+       subtitle = paste0("R² = ", round(r2_log, 3),
+                         ", RMSE = ", round(rmse_log, 3))) +
+  theme_publication()
+
+print(p_loo)
+
+p_loo_resid <- ggplot(loo_df, aes(x = Age, y = residual)) +
+  geom_point(alpha = 0.3, size = 1.5, colour = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +
+  geom_smooth(method = "loess", se = TRUE, colour = "darkred", linewidth = 0.7) +
+  labs(x = "Age (years)", y = "Residual (observed - predicted)",
+       title = "LOO-CV residuals by age") +
+  theme_publication()
+
+print(p_loo_resid)
+```
+
+```{r loo-cv-curve-plot}
+#| eval: !expr params$run_cv
+# Per-fold trajectories: the core model refit without one subject, at median soma depth;
+# red is their mean. curve_df is on the fitted (log) scale; exp() returns the original scale.
+curve_df$display <- exp(curve_df$fit)
+
+p_loo_curves <- ggplot(curve_df, aes(x = Age, y = display, group = left_out)) +
+  geom_line(alpha = 0.15, linewidth = 0.4, colour = "grey25") +
+  stat_summary(aes(group = 1), fun = mean, geom = "line",
+               colour = "firebrick", linewidth = 1.1) +
+  scale_x_continuous(limits = c(0, 55), expand = c(0, 0)) +
+  labs(x = "Age (years)", y = var_label,
+       title = "LOO-CV: per-fold fitted curves",
+       subtitle = paste0(length(unique(curve_df$left_out)),
+                          " folds, 1 subject left out each; red = mean")) +
+  theme_publication()
+
+print(p_loo_curves)
+```
+
+---
+
+# Additional analysis 2: Extended infant data and age shape testing
+
+> Adds the BAR infant dataset (ages about 0.08 to 1 year) to the core data and tests whether
+> the age trajectory needs more flexibility at the young end. Missing soma depths are set to
+> the dataset mean (BAR 408 µm, CORE 685 µm).
+
+## Load and prepare extended infant data
+
+```{r extended-infant-load}
+dat_infant <- load_human_additional("infant", "Ri")
+
+cat("Infant dataset: n =", nrow(dat_infant), "cells from",
+    length(unique(dat_infant$SubjectSerial)), "subjects\n")
+cat("Datasets:", paste(sort(unique(dat_infant$Dataset)), collapse = ", "), "\n")
+cat("BrainArea:", paste(sort(unique(dat_infant$BrainArea)), collapse = ", "), "\n")
+cat("Age range:", round(range(dat_infant$Age), 4), "\n")
+cat("SomaDepth NAs:", sum(is.na(dat_infant$SomaDepth)),
+    "of", nrow(dat_infant), "\n")
+```
+```{r extended-infant-impute}
+# Missing soma depth set to the dataset mean (µm)
+dat_infant <- dat_infant |>
+  mutate(
+    depth_imputed = is.na(SomaDepth),
+    SomaDepth = case_when(
+      !is.na(SomaDepth)       ~ SomaDepth,
+      Dataset == "BAR"        ~ 408,
+      Dataset == "CORE"       ~ 685,
+      TRUE                    ~ NA_real_
+    )
+  )
+
+cat("After imputation - SomaDepth NAs:", sum(is.na(dat_infant$SomaDepth)), "\n")
+cat("Rows with imputed depth:", sum(dat_infant$depth_imputed), "\n")
+```
+
+```{r extended-infant-combine}
+# Combine core and infant data
+dat_extended <- bind_rows(dat_orig, dat_infant) |> droplevels()
+
+extended_prep <- prep_for_modelling(dat_extended, var_scale_factor = 100, species = "human")
+dat_he <- extended_prep$dat
+dat_he$var_to_fit <- dat_he$log_var
+dat_he <- dat_he |>
+  filter(SomaDepth <= max_soma_depth_um, !is.na(var_to_fit)) |>
+  droplevels()
+
+# Data source label for plotting
+dat_he$source <- ifelse(dat_he$Dataset == "CORE",
+                         "Core", "BAR infant")
+dat_he$source <- factor(dat_he$source, levels = c("Core", "BAR infant"))
+
+cat("\nExtended dataset: n =", nrow(dat_he), "cells from",
+    length(unique(dat_he$SubjectSerial)), "subjects\n")
+cat("New age range:", round(range(dat_he$Age), 4), "years\n")
+```
+
+## Model designs - 2 and 3 df
+
+> Fits a 2-df and a 3-df age spline, each with soma depth, a subject random intercept and
+> linear age dispersion, on the extended data and compares them by likelihood-ratio test.
+
+```{r extended-infant-model-design}
+
+h_ext2 <- glmmTMB(
+  var_to_fit ~ ns(age_scaled, 2) + soma_depth_scaled + (1 | SubjectSerial),
+  dispformula = ~ age_scaled,
+  data = dat_he, family = t_family()
+)
+summary(h_ext2)
+
+h_ext3 <- glmmTMB(
+  var_to_fit ~ ns(age_scaled, 3) + soma_depth_scaled + (1 | SubjectSerial),
+  dispformula = ~ age_scaled,
+  data = dat_he, family = t_family()
+)
+summary(h_ext3)
+
+anova(h_ext2, h_ext3)
+```
+
+## GAMLSS alternative
+
+> Fits a GAMLSS model (t family, subject random intercept, P-spline of age on sigma) with a
+> fixed 5-df P-spline over 38 knot intervals.
+
+```{r extended-infant-gamlss}
+
+# gamlss needs complete cases: keep the model columns only
+dat_gamlss <- dat_he |>
+  select(var_to_fit, age_scaled, soma_depth_scaled, SubjectSerial) |>
+  na.omit()
+
+cat("GAMLSS dataset: n =", nrow(dat_gamlss), "complete cases\n")
+
+h_gamlss_df5 <- gamlss(
+  var_to_fit ~ pb(age_scaled, df = 5, control = pb.control(inter = 38)) + soma_depth_scaled + re(random = ~1 | SubjectSerial),
+  sigma.formula = ~ pb(age_scaled),
+  family = TF(),
+  data = dat_gamlss,
+  control = gamlss.control(n.cyc = 100, trace = FALSE)
+)
+
+summary(h_gamlss_df5)
+```
+
+## Save models
+
+```{r extended-infant-save-models}
+save_model(h_ext2, feature_name, "human_infant_ns2.rds")
+save_model_bundle(
+  model          = h_ext2,
+  dat            = dat_he,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "human_infant_ns2_bundle.rds",
+  sf             = sf_h,
+  species        = "human",
+  back_transform = "exp"
+)
+
+save_model(h_ext3, feature_name, "human_infant_ns3.rds")
+save_model_bundle(
+  model          = h_ext3,
+  dat            = dat_he,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "human_infant_ns3_bundle.rds",
+  sf             = sf_h,
+  species        = "human",
+  back_transform = "exp"
+)
+
+save_model(h_gamlss_df5, feature_name, "human_infant_gamlss_df5.rds")
+save_model_bundle(
+  model          = h_gamlss_df5,
+  dat            = dat_gamlss,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "human_infant_gamlss_df5_bundle.rds",
+  sf             = sf_h,
+  species        = "human",
+  back_transform = "exp"
+)
+```
+
+## Trajectories
+
+> Predicts the age trajectory of each model at median soma depth; the dashed line is the core
+> model.
+
+### Fitted scale
+
+```{r extended-infant-model-fits}
+
+# Predictions of the four models on a 500-point age grid at median soma depth
+age_grid_ext         <- seq(min(dat_he$age_scaled), max(dat_he$age_scaled), length.out = 500)
+depth_median_ext     <- median(dat_he$soma_depth_scaled)
+
+# ns(2): EMMs via sjPlot (unnamed factors averaged with equal weights)
+pred.emm_ns2 <- sjPlot::get_model_data(
+  h_ext2, type = "emm",
+  terms = c("age_scaled [all]",
+            paste0("soma_depth_scaled [", depth_median_ext, "]"))
+)
+interp_ns2 <- interpolate_and_transform_antilog(
+  pred.emm_ns2, age_scale_factor = sf_h$age_scale_factor,
+  model = h_ext2, age_grid = age_grid_ext
+)
+pred_ns2 <- data.frame(
+  Age     = interp_ns2$age,
+  fit     = interp_ns2$mean_pred,
+  ci_low  = interp_ns2$lower_ci,
+  ci_high = interp_ns2$upper_ci,
+  model   = "ns(2)"
+)
+
+# ns(3): EMMs via sjPlot
+pred.emm_ns3 <- sjPlot::get_model_data(
+  h_ext3, type = "emm",
+  terms = c("age_scaled [all]",
+            paste0("soma_depth_scaled [", depth_median_ext, "]"))
+)
+interp_ns3 <- interpolate_and_transform_antilog(
+  pred.emm_ns3, age_scale_factor = sf_h$age_scale_factor,
+  model = h_ext3, age_grid = age_grid_ext
+)
+pred_ns3 <- data.frame(
+  Age     = interp_ns3$age,
+  fit     = interp_ns3$mean_pred,
+  ci_low  = interp_ns3$lower_ci,
+  ci_high = interp_ns3$upper_ci,
+  model   = "ns(3)"
+)
+
+# GAMLSS: predictions for the subject whose random intercept is closest to zero.
+# pb() is smooth 1 and re() smooth 2 in mu.smooth.list.
+
+lme_df5      <- getSmo(h_gamlss_df5, which = 2)
+re_df5       <- nlme::ranef(lme_df5)
+typ_subj_df5 <- rownames(re_df5)[which.min(abs(re_df5[[1]]))]
+
+nd_df5 <- data.frame(age_scaled = age_grid_ext,
+                     soma_depth_scaled = depth_median_ext,
+                     SubjectSerial = typ_subj_df5)
+preds_df5 <- predict(h_gamlss_df5, newdata = nd_df5,
+                     what = "mu", type = "response",
+                     data = dat_gamlss)
+pred_gam_df5 <- data.frame(
+  Age     = age_grid_ext * sf_h$age_scale_factor,
+  fit     = as.numeric(preds_df5),
+  ci_low  = NA_real_,
+  ci_high = NA_real_
+)
+pred_gam_df5$model <- "GAMLSS df=5"
+
+# Fitted scale
+p_inf_ns2 <- ggplot() +
+  geom_point(data = dat_he, aes(x = Age, y = var_to_fit, colour = source),
+             alpha = 0.3, size = 2) +
+  scale_colour_manual(values = c("Core" = "steelblue", "BAR infant" = "darkorange")) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(data = pred_ns2, aes(x = Age, y = fit), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_ns2, aes(x = Age, ymin = ci_low, ymax = ci_high),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = "log(Ri)",
+       title = "Extended data: glmmTMB ns(2) - fitted scale",
+       colour = "Data source") +
+  theme_publication()
+
+print(p_inf_ns2)
+
+p_inf_ns3 <- ggplot() +
+  geom_point(data = dat_he, aes(x = Age, y = var_to_fit, colour = source),
+             alpha = 0.3, size = 2) +
+  scale_colour_manual(values = c("Core" = "steelblue", "BAR infant" = "darkorange")) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(data = pred_ns3, aes(x = Age, y = fit), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_ns3, aes(x = Age, ymin = ci_low, ymax = ci_high),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = "log(Ri)",
+       title = "Extended data: glmmTMB ns(3) - fitted scale",
+       colour = "Data source") +
+  theme_publication()
+
+print(p_inf_ns3)
+
+p_inf_gam_df5 <- ggplot() +
+  geom_point(data = dat_he, aes(x = Age, y = var_to_fit, colour = source),
+             alpha = 0.3, size = 2) +
+  scale_colour_manual(values = c("Core" = "steelblue", "BAR infant" = "darkorange")) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(data = pred_gam_df5, aes(x = Age, y = fit), colour = "red", linewidth = 1) +
+  { if (!all(is.na(pred_gam_df5$ci_low)))
+    geom_ribbon(data = pred_gam_df5, aes(x = Age, ymin = ci_low, ymax = ci_high),
+                fill = "red", alpha = 0.15) } +
+  labs(x = "Age (years)", y = "log(Ri)",
+       title = "Extended data: GAMLSS df=5 - fitted scale",
+       colour = "Data source") +
+  theme_publication()
+
+print(p_inf_gam_df5)
+```
+
+### Original scale
+
+```{r extended-infant-model-fits-original}
+pred_ns2$fit_orig     <- log_to_original_mean(pred_ns2$fit)
+pred_ns2$ci_low_orig  <- log_to_original_mean(pred_ns2$ci_low)
+pred_ns2$ci_high_orig <- log_to_original_mean(pred_ns2$ci_high)
+
+p_inf_ns2_orig <- ggplot() +
+  geom_point(data = dat_he, aes(x = Age, y = var_name, colour = source),
+             alpha = 0.3, size = 2) +
+  scale_colour_manual(values = c("Core" = "steelblue", "BAR infant" = "darkorange")) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit_orig), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(data = pred_ns2, aes(x = Age, y = fit_orig), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_ns2, aes(x = Age, ymin = ci_low_orig, ymax = ci_high_orig),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = var_label,
+       title = "Extended data: glmmTMB ns(2) - original scale",
+       colour = "Data source") +
+  theme_publication()
+
+print(p_inf_ns2_orig)
+
+pred_ns3$fit_orig     <- log_to_original_mean(pred_ns3$fit)
+pred_ns3$ci_low_orig  <- log_to_original_mean(pred_ns3$ci_low)
+pred_ns3$ci_high_orig <- log_to_original_mean(pred_ns3$ci_high)
+
+p_inf_ns3_orig <- ggplot() +
+  geom_point(data = dat_he, aes(x = Age, y = var_name, colour = source),
+             alpha = 0.3, size = 2) +
+  scale_colour_manual(values = c("Core" = "steelblue", "BAR infant" = "darkorange")) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit_orig), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(data = pred_ns3, aes(x = Age, y = fit_orig), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_ns3, aes(x = Age, ymin = ci_low_orig, ymax = ci_high_orig),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = var_label,
+       title = "Extended data: glmmTMB ns(3) - original scale",
+       colour = "Data source") +
+  theme_publication()
+
+print(p_inf_ns3_orig)
+
+pred_gam_df5$fit_orig     <- log_to_original_mean(pred_gam_df5$fit)
+pred_gam_df5$ci_low_orig  <- log_to_original_mean(pred_gam_df5$ci_low)
+pred_gam_df5$ci_high_orig <- log_to_original_mean(pred_gam_df5$ci_high)
+
+p_inf_gam_df5_orig <- ggplot() +
+  geom_point(data = dat_he, aes(x = Age, y = var_name, colour = source),
+             alpha = 0.3, size = 2) +
+  scale_colour_manual(values = c("Core" = "steelblue", "BAR infant" = "darkorange")) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit_orig), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(data = pred_gam_df5, aes(x = Age, y = fit_orig), colour = "red", linewidth = 1) +
+  { if (!all(is.na(pred_gam_df5$ci_low_orig)))
+    geom_ribbon(data = pred_gam_df5, aes(x = Age, ymin = ci_low_orig, ymax = ci_high_orig),
+                fill = "red", alpha = 0.15) } +
+  labs(x = "Age (years)", y = var_label,
+       title = "Extended data: GAMLSS df=5 - original scale",
+       colour = "Data source") +
+  theme_publication()
+
+print(p_inf_gam_df5_orig)
+```
+### Overlay
+
+
+```{r extended-infant-overlay}
+overlay_df <- dplyr::bind_rows(
+  pred_ns2[, c("Age", "fit", "ci_low", "ci_high", "model")],
+  pred_ns3[, c("Age", "fit", "ci_low", "ci_high", "model")],
+  pred_gam_df5[, c("Age", "fit", "ci_low", "ci_high", "model")]
+)
+overlay_df$model <- factor(overlay_df$model,
+                           levels = c("ns(2)", "ns(3)", "GAMLSS df=5"))
+
+overlay_colours <- c("ns(2)" = "steelblue", "ns(3)" = "darkorange",
+                     "GAMLSS df=5" = "purple4")
+
+# Fitted scale
+p_overlay_fitted <- ggplot(overlay_df,
+                            aes(x = Age, y = fit, colour = model, fill = model)) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, colour = NA) +
+  scale_colour_manual(name = "Model", values = overlay_colours) +
+  scale_fill_manual(name = "Model", values = overlay_colours) +
+  labs(x = "Age (years)", y = "log(Ri)",
+       title = "Infant extension - mean predictions (fitted scale)") +
+  theme_publication()
+
+print(p_overlay_fitted)
+
+# Original scale
+overlay_df$fit_orig     <- log_to_original_mean(overlay_df$fit)
+overlay_df$ci_low_orig  <- log_to_original_mean(overlay_df$ci_low)
+overlay_df$ci_high_orig <- log_to_original_mean(overlay_df$ci_high)
+
+p_overlay_orig <- ggplot(overlay_df,
+                          aes(x = Age, y = fit_orig, colour = model, fill = model)) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit_orig), colour = "black", linewidth = 1, linetype = "dashed", inherit.aes = FALSE) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = ci_low_orig, ymax = ci_high_orig),
+              alpha = 0.15, colour = NA) +
+  scale_colour_manual(name = "Model", values = overlay_colours) +
+  scale_fill_manual(name = "Model", values = overlay_colours) +
+  labs(x = "Age (years)", y = var_label,
+       title = "Infant extension - mean predictions (original scale)") +
+  theme_publication()
+
+print(p_overlay_orig)
+```
+
+# Summary output
+
+> Writes the core-model parameters (with the age Wald test) and the ns(2) vs ns(3) comparison
+> on the extended data to `output/`.
+
+```{r summary-csv}
+
+# Write numbers without scientific notation
+old_scipen <- getOption("scipen")
+options(scipen = 999)
+core_fixed <- broom.mixed::tidy(h_best, effects = "fixed", conf.int = TRUE) |>
+  mutate(component = "fixed")
+core_ran <- broom.mixed::tidy(h_best, effects = "ran_pars") |>
+  mutate(component = "random")
+core_disp <- tryCatch({
+  disp_coefs <- summary(h_best)$coefficients$disp
+  data.frame(
+    effect    = "fixed",
+    component = "dispersion",
+    term      = rownames(disp_coefs),
+    estimate  = disp_coefs[, "Estimate"],
+    std.error = disp_coefs[, "Std. Error"],
+    statistic = disp_coefs[, "z value"],
+    p.value   = disp_coefs[, "Pr(>|z|)"],
+    row.names = NULL
+  )
+}, error = function(e) NULL)
+core_params <- dplyr::bind_rows(core_fixed, core_ran, core_disp) |>
+  mutate(feature = feature_name, scale = "log")
+core_params <- dplyr::bind_rows(core_params, age_rows)
+write.csv(core_params,
+          here::here("output", "human_core_parameters", paste0(feature_name, ".csv")),
+          row.names = FALSE)
+
+infant_glm_anova <- anova(h_ext2, h_ext3)
+infant_comparison <- data.frame(
+  Comparison        = "ns(2) vs ns(3)",
+  df                = infant_glm_anova$`Chi Df`[2],   # LRT df: difference in number of parameters
+  Chisq             = infant_glm_anova$Chisq[2],
+  p_value           = infant_glm_anova$`Pr(>Chisq)`[2],
+  AIC_model1        = AIC(h_ext2),
+  AIC_model2        = AIC(h_ext3),
+  BIC_model1        = BIC(h_ext2),
+  BIC_model2        = BIC(h_ext3),
+  n_subjects_total  = length(unique(dat_he$SubjectSerial)),
+  n_cells_total     = nrow(dat_he),
+  n_subjects_core   = length(unique(dat_h$SubjectSerial)),
+  n_cells_core      = nrow(dat_h),
+  stringsAsFactors  = FALSE
+)
+write.csv(infant_comparison,
+          here::here("output", "human_infant_comparison", paste0(feature_name, ".csv")),
+          row.names = FALSE)
+
+cat("All summary CSVs saved for", feature_name, "\n")
+options(scipen = old_scipen)
+```
+
+---
+
+# Session info
+
+```{r}
+sessionInfo()
+```

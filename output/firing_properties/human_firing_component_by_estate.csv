@@ -1,0 +1,7 @@
+"estate","dev_group","n_cells","n_irregular","n_mixed","n_regular","pct_irregular_of_estate","pct_mixed_of_estate","pct_regular_of_estate","pct_of_irregular","pct_of_mixed","pct_of_regular"
+"E1","e-state 1",85,5,42,38,5.9,49.4,44.7,6.1,51.2,15.9
+"E2","e-state 2",137,12,26,99,8.8,19,72.3,14.6,31.7,41.4
+"E3","e-state 3",119,5,12,102,4.2,10.1,85.7,6.1,14.6,42.7
+"E4","e-state 4",62,60,2,0,96.8,3.2,0,73.2,2.4,0
+"not clustered",NA,76,30,17,29,39.5,22.4,38.2,NA,NA,NA
+"all clustered",NA,403,82,82,239,20.3,20.3,59.3,100,100,100

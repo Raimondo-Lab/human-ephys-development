@@ -1,0 +1,3 @@
+"grouping",".y.","n","statistic","df","p","method"
+"stage","value",254,101.622,3,0.000000000000000000000696,"Kruskal-Wallis"
+"agecat","value",276,49.4421,3,0.000000000105,"Kruskal-Wallis"

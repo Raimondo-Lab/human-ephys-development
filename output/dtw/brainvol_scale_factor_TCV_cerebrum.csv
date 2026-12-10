@@ -1,0 +1,2 @@
+human_structure,mouse_structure,youngest_human_age,start_vol,end_vol,fit_human_age_from,fit_human_age_to,fit_mouse_age_from,fit_mouse_age_to,scale_factor,scale_factor_days,rsq,dtw_dist
+TCV,cerebrum,0.91,0.573303308606587,0.99,0.913091309130913,8.62486248624863,6.32513251325132,24.7609760976098,161.914076789158,162,0.997161697682551,1.85000663551776

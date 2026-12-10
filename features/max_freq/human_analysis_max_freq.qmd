@@ -1,0 +1,609 @@
+---
+title: "Max Firing Frequency - Human"
+author: "Matthijs Verhoog"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+execute:
+  warning: false
+  message: false
+---
+
+# Setup
+
+```{r setup}
+library(glmmTMB)
+library(splines)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(DHARMa)
+library(gamlss)
+library(gamlss.mx)
+library(sjPlot)
+
+source(here::here("R", "functions.R"))
+source(here::here("R", "age_grids.R"))
+source(here::here("R", "get_predictions.R"))
+
+feature_name <- "max_freq"
+var_label    <- "Max Firing Frequency (Hz)"
+
+# ---- settings ----
+max_soma_depth_um <- 1500                      # soma depth cut-off (µm)
+seed              <- 42                        # seed of the random number generator
+delta_bic_min     <- 10                        # BIC reduction that selects K = 2
+n_age_grid        <- 300                       # points on the trajectory age grid
+age_stage_breaks  <- c(-Inf, 2, 12, 20, Inf)   # age-stage boundaries (years)
+alpha_lrt         <- 0.05                      # significance level of the likelihood-ratio tests
+n_sim_dharma      <- 1000                      # simulated residuals per model (DHARMa)
+```
+
+# Load & prepare data
+
+## Core dataset (temporal cortex)
+
+```{r load-human}
+dat_orig <- load_human("MaxFreq")
+
+human_prep <- prep_for_modelling(dat_orig, var_scale_factor = 1, species = "human")
+dat_h <- human_prep$dat
+sf_h  <- human_prep$sf
+
+dat_h$var_to_fit <- dat_h$var_name
+
+# Filter extreme soma depths
+dat_h <- subset(dat_h, SomaDepth <= max_soma_depth_um)
+# Cells without an AP-stats row have NA firing values in the data table.
+set.seed(seed)
+
+cat("Core dataset: n =", nrow(dat_h), "cells from",
+    length(unique(dat_h$SubjectSerial)), "subjects\n")
+cat("BrainArea:", paste(levels(dat_h$BrainArea), collapse = ", "), "\n")
+cat("Age range:", round(range(dat_h$Age), 2), "\n")
+cat("SomaDepth NAs:", sum(is.na(dat_h$SomaDepth)), "\n")
+
+dat_h$.row <- seq_len(nrow(dat_h))
+dat_mx <- na.omit(dat_h[, c(".row", "var_to_fit", "age_scaled", "Age",
+                             "soma_depth_scaled")])
+dat_mx$log_var <- log(dat_mx$var_to_fit)
+mx_cellserial <- dat_h$CellSerial[dat_mx$.row]
+dat_mx$.row <- NULL
+cat("Mixture model dataset: n =", nrow(dat_mx), "cells\n")
+
+hist(dat_h$var_name, main = "Raw Max Firing Frequency", xlab = var_label)
+plot(dat_h$var_name ~ dat_h$age_scaled, xlab = "Age / 10", ylab = var_label)
+```
+
+# Human - Stepwise mixture model building
+
+> Gaussian mixture models of log(max firing frequency), fit with `gamlssMX`. The component
+> means (mu) depend on age and soma depth, the mixing proportion on age.
+
+## Step 1: Number of components (K = 1 vs K = 2)
+
+> One- and two-component models are compared by BIC; K = 2 is selected when it
+> lowers BIC by more than 10.
+
+```{r mx-fit}
+mu_formula <- log_var ~ ns(age_scaled, 2) + soma_depth_scaled
+
+mx_k1 <- gamlssMX(
+  mu_formula,
+  sigma.formula = ~ 1,
+  data    = dat_mx,
+  family  = NO,
+  K       = 1,
+  control = MX.control(cc = 1e-4, n.cyc = 200, trace = FALSE)
+)
+
+mx_k2 <- gamlssMX(
+  mu_formula,
+  sigma.formula = ~ 1,
+  pi.formula    = ~ ns(age_scaled, 2),
+  data    = dat_mx,
+  family  = NO,
+  K       = 2,
+  control = MX.control(cc = 1e-4, n.cyc = 200, trace = FALSE)
+)
+
+n_obs <- nrow(dat_mx)
+bic_k1 <- GAIC(mx_k1, k = log(n_obs))
+bic_k2 <- GAIC(mx_k2, k = log(n_obs))
+delta_bic <- bic_k1 - bic_k2
+
+cat("K=1  AIC:", AIC(mx_k1), "  BIC:", bic_k1, "\n")
+cat("K=2  AIC:", AIC(mx_k2), "  BIC:", bic_k2, "\n")
+cat("Delta BIC (K1 - K2):", round(delta_bic, 1), "\n")
+
+select_k2 <- delta_bic > delta_bic_min
+cat("\n>>> Decision: K =", ifelse(select_k2, "2", "1"),
+    "(Delta BIC =", round(delta_bic, 1), ")\n")
+if (!select_k2) {
+  cat(">>> K=1 retained: mixture model not justified for this feature.\n")
+}
+```
+
+## Step 2: Dispersion
+
+> If K = 2 is selected, constant, linear-age and spline-age (2 df) sigma are
+> compared by BIC and the lowest is kept.
+
+```{r mx-sigma-select}
+if (select_k2) {
+  mx_s1 <- tryCatch(
+    gamlssMX(mu_formula,
+             sigma.formula = ~ age_scaled,
+             pi.formula    = ~ ns(age_scaled, 2),
+             data = dat_mx, family = NO, K = 2,
+             control = MX.control(cc = 1e-4, n.cyc = 200, trace = FALSE)),
+    error = function(e) { cat("sigma ~ age_scaled failed:", e$message, "\n"); NULL }
+  )
+
+  mx_s2 <- tryCatch(
+    gamlssMX(mu_formula,
+             sigma.formula = ~ ns(age_scaled, 2),
+             pi.formula    = ~ ns(age_scaled, 2),
+             data = dat_mx, family = NO, K = 2,
+             control = MX.control(cc = 1e-4, n.cyc = 200, trace = FALSE)),
+    error = function(e) { cat("sigma ~ ns(age,2) failed:", e$message, "\n"); NULL }
+  )
+
+  sigma_bic <- data.frame(
+    model = c("sigma ~ 1", "sigma ~ age", "sigma ~ ns(age, 2)"),
+    BIC   = c(GAIC(mx_k2, k = log(n_obs)),
+              if (!is.null(mx_s1)) GAIC(mx_s1, k = log(n_obs)) else NA,
+              if (!is.null(mx_s2)) GAIC(mx_s2, k = log(n_obs)) else NA)
+  )
+  print(sigma_bic)
+
+  mx_best <- mx_k2
+  best_label <- "sigma ~ 1"
+  if (!is.null(mx_s1) && GAIC(mx_s1, k = log(n_obs)) < GAIC(mx_best, k = log(n_obs))) {
+    mx_best <- mx_s1; best_label <- "sigma ~ age"
+  }
+  if (!is.null(mx_s2) && GAIC(mx_s2, k = log(n_obs)) < GAIC(mx_best, k = log(n_obs))) {
+    mx_best <- mx_s2; best_label <- "sigma ~ ns(age, 2)"
+  }
+  cat(">>> Selected:", best_label, "(BIC =", GAIC(mx_best, k = log(n_obs)), ")\n")
+} else {
+  mx_best <- mx_k1
+  cat(">>> K=1 selected; sigma selection skipped.\n")
+}
+```
+
+# Core model
+
+```{r final-summary}
+
+models_list <- mx_best$models
+n_comp <- length(models_list)
+
+for (k in seq_len(n_comp)) {
+  cat("\n--- Component", k, "---\n")
+  cat("Mu coefficients (log scale):\n")
+  print(coef(models_list[[k]], what = "mu"))
+  cat("Sigma coefficients (log-link):\n")
+  print(coef(models_list[[k]], what = "sigma"))
+}
+
+# Saved as the core model only when K = 2; for K = 1 the GLM below is saved instead.
+if (select_k2) {
+  save_model(mx_best, feature_name, "human_core.rds")
+  save_model_bundle(
+    model          = mx_best,
+    dat            = dat_mx,
+    response_name  = "log_var",
+    feature_name   = feature_name,
+    filename       = "human_core_bundle.rds",
+    sf             = sf_h,
+    species        = "human",
+    back_transform = "exp"
+  )
+}
+```
+
+## Trajectories
+
+```{r mx-trajectories}
+age_grid_mx <- seq(min(dat_mx$age_scaled), max(dat_mx$age_scaled), length.out = n_age_grid)
+depth_median <- median(dat_mx$soma_depth_scaled)
+newdata_mx  <- data.frame(age_scaled = age_grid_mx,
+                           soma_depth_scaled = depth_median)
+
+# The NO family has an identity link for mu, so mu is on the log scale
+# The basis of the fit: the terms of the model frame of dat_mx keep the ns() knots at the
+# recorded ages (built from the formula on newdata_mx, they would sit on the grid).
+tt_mx  <- delete.response(terms(model.frame(~ ns(age_scaled, 2) + soma_depth_scaled, data = dat_mx)))
+X_grid <- model.matrix(tt_mx, model.frame(tt_mx, newdata_mx))
+
+comp_preds <- lapply(seq_len(n_comp), function(k) {
+  mu_log <- as.numeric(X_grid %*% coef(models_list[[k]], what = "mu"))
+  data.frame(
+    age_scaled = age_grid_mx,
+    Age        = age_grid_mx * sf_h$age_scale_factor,
+    mu_log     = mu_log,
+    mu         = exp(mu_log),
+    component  = paste0("Component ", k)
+  )
+}) |> do.call(what = rbind)
+
+if (n_comp > 1) {
+  post_probs <- mx_best$post.prob
+  dat_mx$comp_assign <- factor(apply(post_probs, 1, which.max))
+  dat_mx$comp_prob   <- apply(post_probs, 1, max)
+} else {
+  dat_mx$comp_assign <- factor(rep(1, nrow(dat_mx)))
+  dat_mx$comp_prob   <- 1
+}
+
+# Signed posterior probability for the colour scale: comp_prob (0.5 to 1) is
+# rescaled to 0-1, raised to gamma_stretch and signed by component
+gamma_stretch <- 1.5                           # higher = more grey for uncertain points
+
+if (n_comp > 1) {
+  p_raw <- 2 * dat_mx$comp_prob - 1          # 0 = uncertain, 1 = certain
+  p_stretched <- p_raw ^ gamma_stretch
+  dat_mx$prob_signed <- ifelse(dat_mx$comp_assign == "1",
+                               p_stretched, -p_stretched)
+} else {
+  dat_mx$prob_signed <- 1
+}
+
+p_mx_assign <- ggplot(dat_mx, aes(x = Age, y = var_to_fit, colour = prob_signed)) +
+  geom_point(size = 2) +
+  geom_line(data = comp_preds, aes(x = Age, y = mu, group = component),
+            colour = "black", linewidth = 1.2) +
+  {
+    # Colour-bar breaks at probability values, mapped through the gamma stretch
+    prob_ticks   <- c(0.5, 0.8, 1.0)
+    stretch_ticks <- (2 * prob_ticks - 1) ^ gamma_stretch
+    sb <- c(-rev(stretch_ticks[-1]), stretch_ticks)
+    sl <- c(paste0(rev(prob_ticks[-1]), "\nComp 2"), "0.5",
+            paste0(prob_ticks[-1], "\nComp 1"))
+    scale_colour_gradientn(
+      name = "P(component)",
+      colours = c("blue", "grey90", "red"),
+      values  = scales::rescale(c(-1, 0, 1)),
+      limits  = c(-1, 1),
+      breaks  = sb,
+      labels  = sl
+    )
+  } +
+  labs(x = "Age (years)", y = var_label,
+       title = "Posterior component assignment") +
+  theme_publication() +
+  theme(legend.key.height = unit(1.5, "cm"))
+
+print(p_mx_assign)
+
+cat("\nComponent sizes:\n")
+print(table(dat_mx$comp_assign))
+cat("\nComponent means (original scale):\n")
+for (k in seq_len(n_comp)) {
+  vals <- dat_mx$var_to_fit[dat_mx$comp_assign == k]
+  cat("  Component", k, ": mean =", round(mean(vals), 3),
+      ", median =", round(median(vals), 3), ", n =", length(vals), "\n")
+}
+```
+
+# Component densities
+
+> Kernel densities of the feature in each age stage, split by posterior
+> component assignment.
+
+```{r mx-empirical-density}
+dat_mx$age_bin <- cut(dat_mx$Age,
+                      breaks = age_stage_breaks,
+                      labels = c("Infant (0-2 yr)", "Childhood (2-12 yr)",
+                                 "Adolescence (12-20 yr)", "Adulthood (20+ yr)"))
+
+x_upper <- quantile(dat_mx$var_to_fit, 0.99) + 2
+
+dens_data <- dat_mx %>%
+  group_by(age_bin) %>%
+  group_modify(~ {
+    d_all <- density(.x$var_to_fit, from = 0, to = x_upper, n = 512)
+    n_total <- nrow(.x)
+
+    comp_dens <- list()
+    for (k in c("1", "2")) {
+      sub <- .x$var_to_fit[.x$comp_assign == k]
+      if (length(sub) > 2) {
+        d_k <- density(sub, from = 0, to = x_upper, n = 512)
+        comp_dens[[k]] <- d_k$y * length(sub) / n_total
+      } else {
+        comp_dens[[k]] <- rep(0, 512)
+      }
+    }
+
+    comp_sum <- comp_dens[["1"]] + comp_dens[["2"]]
+    safe_sum <- ifelse(comp_sum == 0, 1, comp_sum)
+
+    tibble(
+      x = d_all$x,
+      total = d_all$y,
+      `Component 1` = d_all$y * comp_dens[["1"]] / safe_sum,
+      `Component 2` = d_all$y * comp_dens[["2"]] / safe_sum
+    )
+  }) %>%
+  ungroup()
+
+dens_long <- dens_data %>%
+  pivot_longer(cols = c(`Component 1`, `Component 2`),
+               names_to = "component", values_to = "density")
+
+p_mx_emp <- ggplot(dens_long, aes(x = x, y = density, fill = component)) +
+  geom_area(position = "identity", alpha = 0.4) +
+  geom_line(data = dens_data, aes(x = x, y = total),
+            inherit.aes = FALSE, colour = "black", linewidth = 0.6) +
+  scale_fill_manual(name = "Component",
+                    values = c("Component 1" = "red", "Component 2" = "blue")) +
+  facet_wrap(~ age_bin, scales = "free_y") +
+  coord_cartesian(xlim = c(0, x_upper)) +
+  labs(x = var_label, y = "Density",
+       title = "Empirical density by component and age stage") +
+  theme_publication() +
+  theme(legend.position = "bottom")
+
+print(p_mx_emp)
+
+p_mx_emp_fixed <- p_mx_emp +
+  facet_wrap(~ age_bin) +
+  ggtitle("Empirical density by component and age stage (fixed y-axis)")
+
+print(p_mx_emp_fixed)
+```
+
+# Human - Stepwise GLM model building - IF no mixture components
+
+> Run only if K = 1 is selected: a GLM with a subject random intercept on the
+> original scale, built with the same stepwise procedure as the non-mixture features.
+
+## Step 1: Base model - Age shape
+
+```{r glm-step1-base, eval=!select_k2}
+h_m0 <- glmmTMB(var_to_fit ~ age_scaled         + soma_depth_scaled + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+h_m1 <- glmmTMB(var_to_fit ~ ns(age_scaled, 2)  + soma_depth_scaled + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+h_m2 <- glmmTMB(var_to_fit ~ ns(age_scaled, 3)  + soma_depth_scaled + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+
+a01 <- anova(h_m0, h_m1)
+a12 <- anova(h_m1, h_m2)
+print(a01)
+print(a12)
+```
+
+> **Decision**: Automated selection based on LRT p-values.
+
+```{r glm-step1-select, eval=!select_k2}
+p_01 <- a01$`Pr(>Chisq)`[2]
+p_12 <- a12$`Pr(>Chisq)`[2]
+
+if (is.na(p_01) || p_01 >= alpha_lrt) {
+  a02 <- anova(h_m0, h_m2)
+  p_02 <- a02$`Pr(>Chisq)`[2]
+  if (!is.na(p_02) && p_02 < alpha_lrt) {
+    h_best <- h_m2
+    cat(">>> Auto-selected: ns(age, 3) (p_vs_linear =", round(p_02, 4), ")\n")
+  } else {
+    h_best <- h_m0
+    cat(">>> Auto-selected: linear age (p_ns2 =", round(p_01, 4), ", p_ns3 =", round(p_02, 4), ")\n")
+  }
+} else if (is.na(p_12) || p_12 >= alpha_lrt) {
+  h_best <- h_m1
+  cat(">>> Auto-selected: ns(age, 2) (p_ns2_vs_ns3 =", round(p_12, 4), ")\n")
+} else {
+  h_best <- h_m2
+  cat(">>> Auto-selected: ns(age, 3) (p_ns2_vs_ns3 =", round(p_12, 4), ")\n")
+}
+```
+
+## Step 2: Dispersion models
+
+```{r glm-step2-dispersion, eval=!select_k2}
+h_disp1 <- update(h_best, dispformula = ~ age_scaled)
+h_disp2 <- update(h_best, dispformula = ~ ns(age_scaled, 2))
+
+a_d1 <- anova(h_best,  h_disp1)
+a_d2 <- anova(h_disp1, h_disp2)
+print(a_d1)
+print(a_d2)
+```
+
+> **Decision**: Automated selection based on LRT.
+
+```{r glm-step2-select, eval=!select_k2}
+p_d1 <- a_d1$`Pr(>Chisq)`[2]
+p_d2 <- a_d2$`Pr(>Chisq)`[2]
+
+if (is.na(p_d1) || p_d1 >= alpha_lrt) {
+  a_d2_base <- anova(h_best, h_disp2)
+  p_d2_base <- a_d2_base$`Pr(>Chisq)`[2]
+  if (!is.na(p_d2_base) && p_d2_base < alpha_lrt) {
+    h_best <- h_disp2
+    cat(">>> Auto-selected: ns(2) dispersion (p_vs_constant =", round(p_d2_base, 4), ")\n")
+  } else {
+    cat(">>> Dispersion: constant (p_linear =", round(p_d1, 4), ", p_ns2 =", round(p_d2_base, 4), ")\n")
+  }
+} else if (is.na(p_d2) || p_d2 >= alpha_lrt) {
+  h_best <- h_disp1
+  cat(">>> Auto-selected: linear dispersion (p_ns2 =", round(p_d2, 4), ")\n")
+} else {
+  h_best <- h_disp2
+  cat(">>> Auto-selected: ns(2) dispersion (p =", round(p_d2, 4), ")\n")
+}
+```
+
+## GLM core model
+
+```{r glm-core-summary, eval=!select_k2}
+cat("=== GLM core model (temporal cortex) ===\n")
+summary(h_best)
+
+res_core <- simulateResiduals(h_best, n = n_sim_dharma)
+plot(res_core)
+
+save_model(h_best, feature_name, "human_core_glm.rds")
+save_model_bundle(
+  model          = h_best,
+  dat            = dat_h,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "human_core_glm_bundle.rds",
+  sf             = sf_h,
+  species        = "human",
+  back_transform = "identity"
+)
+```
+
+## GLM trajectories
+
+```{r glm-trajectories, eval=!select_k2}
+best_model <- h_best
+age_grid <- age_grid_human
+has_depth  <- "soma_depth_scaled" %in% names(fixef(h_best)$cond)
+
+if (has_depth) {
+  depth_median_scaled <- median(dat_h$soma_depth_scaled)
+  pred.emm <- sjPlot::get_model_data(
+    best_model, type = "emm",
+    terms = c("age_scaled [all]",
+              paste0("soma_depth_scaled [", depth_median_scaled, "]"))
+  )
+} else {
+  pred.emm <- sjPlot::get_model_data(
+    best_model, type = "emm",
+    terms = "age_scaled [all]"
+  )
+}
+
+interpolated <- interpolate_and_transform_scaled(
+  pred.emm, age_scale_factor = sf_h$age_scale_factor, scale_factor = 1,
+  model = best_model, age_grid = age_grid
+)
+
+pred_core_df <- data.frame(
+  Age     = interpolated$age,
+  fit     = interpolated$mean_pred,
+  ci_low  = interpolated$lower_ci,
+  ci_high = interpolated$upper_ci
+)
+
+p_core_fitted <- ggplot() +
+  geom_point(data = dat_h, aes(x = Age, y = var_to_fit),
+             colour = "steelblue", alpha = 0.3, size = 2) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_core_df, aes(x = Age, ymin = ci_low, ymax = ci_high),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = var_label,
+       title = paste("GLM core model:", feature_name, "vs age")) +
+  theme_publication()
+
+print(p_core_fitted)
+```
+
+# Summary output
+
+```{r summary-csv-mx, eval=select_k2}
+# Written only when K = 2; for K = 1 the GLM chunk below writes the parameters.
+old_scipen <- getOption("scipen")
+options(scipen = 999)
+
+# Component and mixing coefficients with observed-information Wald errors, then
+# the BIC evidence for the number of components (R/functions.R).
+mx_params <- bind_rows(
+  mixture_param_rows(mx_best, dat_mx, feature_name),
+  mixture_evidence_rows(mx_best, mx_k1, mx_k2, n_obs, feature_name)
+)
+
+write.csv(mx_params,
+          here::here("output", "human_core_parameters_mx", paste0(feature_name, "_mx.csv")),
+          row.names = FALSE)
+
+cat("Saved mixture model parameters to", paste0(feature_name, "_mx.csv"), "\n")
+
+options(scipen = old_scipen)
+```
+
+```{r summary-csv-mx-assignment, eval=select_k2}
+# Per-cell posterior component assignment, joined into the cross-feature summary
+# on CellSerial. Components are relabelled by empirical mean so labels are
+# comparable across features: "low", "high" and, for K > 2, "mid1", "mid2", ...
+comp_means <- tapply(dat_mx$var_to_fit, dat_mx$comp_assign, mean)
+ord        <- order(comp_means)                # component indices, ascending mean
+n_lab      <- length(ord)
+
+label_map             <- character(n_lab)
+label_map[ord[1]]     <- "low"
+label_map[ord[n_lab]] <- "high"
+if (n_lab > 2) for (i in 2:(n_lab - 1)) label_map[ord[i]] <- paste0("mid", i - 1)
+
+comp_idx <- as.integer(dat_mx$comp_assign)
+comp_assignment <- data.frame(
+  CellSerial      = mx_cellserial,
+  feature         = feature_name,
+  component       = comp_idx,
+  component_label = label_map[comp_idx],
+  post_prob       = dat_mx$comp_prob
+)
+for (j in seq_len(n_lab)) {
+  comp_assignment[[paste0("prob_", label_map[j])]] <- mx_best$post.prob[, j]
+}
+
+out_dir <- here::here("output", "component_assignment")
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+write.csv(comp_assignment,
+          file.path(out_dir,
+                    paste0("human_", feature_name, "_component_assignment.csv")),
+          row.names = FALSE)
+
+cat("Component labelling (by empirical mean):\n")
+print(data.frame(component = seq_len(n_lab), label = label_map,
+                 mean = round(as.numeric(comp_means), 3)))
+cat("Saved per-cell component assignment to",
+    paste0("human_", feature_name, "_component_assignment.csv"), "\n")
+```
+
+```{r summary-csv-glm, eval=!select_k2}
+core_fixed <- broom.mixed::tidy(h_best, effects = "fixed", conf.int = TRUE) |>
+  mutate(component = "fixed")
+core_ran <- broom.mixed::tidy(h_best, effects = "ran_pars") |>
+  mutate(component = "random")
+core_disp <- tryCatch({
+  disp_coefs <- summary(h_best)$coefficients$disp
+  data.frame(
+    effect    = "fixed",
+    component = "dispersion",
+    term      = rownames(disp_coefs),
+    estimate  = disp_coefs[, "Estimate"],
+    std.error = disp_coefs[, "Std. Error"],
+    statistic = disp_coefs[, "z value"],
+    p.value   = disp_coefs[, "Pr(>|z|)"],
+    row.names = NULL
+  )
+}, error = function(e) NULL)
+
+core_params <- dplyr::bind_rows(core_fixed, core_ran, core_disp) |>
+  mutate(feature = feature_name, scale = "original")
+write.csv(core_params,
+          here::here("output", "human_core_parameters", paste0(feature_name, ".csv")),
+          row.names = FALSE)
+
+cat("Saved GLM parameters to", paste0(feature_name, ".csv"), "\n")
+
+options(scipen = old_scipen)
+```
+
+---
+
+# Session info
+
+```{r}
+sessionInfo()
+```

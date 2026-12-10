@@ -1,0 +1,8 @@
+"effect","component","term","estimate","std.error","statistic","p.value","conf.low","conf.high","group","feature","scale","fit"
+"fixed","fixed","(Intercept)",0.86345152326706,0.0150944493013104,57.203247765528,0,0.833866946270025,0.893036100264094,NA,"thresh_ratio","original","exact likelihood (subject intercept integrated numerically, R/exact_t_lmm.R)"
+"fixed","fixed","age_scaled",0.00516002656977638,0.00362464523507896,1.42359492726023,0.1545637651423,-0.00194414754771309,0.0122642006872658,NA,"thresh_ratio","original","exact likelihood (subject intercept integrated numerically, R/exact_t_lmm.R)"
+"ran_pars","random","sd__(Intercept)",0.0508809185137222,NA,NA,NA,NA,NA,"SubjectSerial","thresh_ratio","original","exact likelihood (subject intercept integrated numerically, R/exact_t_lmm.R)"
+"age_effect","wald","age_at_median_depth",NA,NA,2.02662251692107,0.154563765142301,NA,NA,"age_scaled","thresh_ratio","original","exact likelihood (subject intercept integrated numerically, R/exact_t_lmm.R)"
+"model_selection","age_effect","df_age",1,NA,NA,NA,NA,NA,NA,"thresh_ratio","original","exact likelihood (subject intercept integrated numerically, R/exact_t_lmm.R)"
+"model_selection","age_effect","eval_depth_um",NA,NA,NA,NA,NA,NA,NA,"thresh_ratio","original","exact likelihood (subject intercept integrated numerically, R/exact_t_lmm.R)"
+"model_selection","family","t_df",1.77285554682458,NA,NA,NA,NA,NA,NA,"thresh_ratio","original","exact likelihood (subject intercept integrated numerically, R/exact_t_lmm.R)"

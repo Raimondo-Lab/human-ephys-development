@@ -1,0 +1,3 @@
+"APnr","rmse","r2","n","n_subjects","scale","n_cells","n_cells_dataset","n_subjects_dataset","feature"
+"1",0.299276141186407,0.824462956477666,151,42,"log",151,151,42,"maxdvdt"
+"10",0.421883805319385,0.751223522084393,151,42,"log",151,151,42,"maxdvdt"

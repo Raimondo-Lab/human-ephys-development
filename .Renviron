@@ -1,0 +1,5 @@
+# Skip renv's on-load lockfile sync scan (the ~30s/worker dependency discovery
+# that runs every time renv activates -- in the main session and each parallel
+# worker). The library is managed explicitly via renv::restore() / renv::snapshot();
+# run renv::status() by hand when you want to check for package drift.
+RENV_CONFIG_SYNCHRONIZED_CHECK=FALSE

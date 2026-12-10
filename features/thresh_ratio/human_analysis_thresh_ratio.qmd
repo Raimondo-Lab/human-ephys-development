@@ -1,0 +1,275 @@
+---
+title: "Threshold Ratio - Human"
+author:
+  - name: "Matthijs Verhoog"
+    affiliations:
+      - "Division of Cell Biology, Department of Human Biology, University of Cape Town"
+      - "Neuroscience Institute, University of Cape Town"
+  - name: "Jared Tavares"
+    affiliations: "Department of Statistics, University of Cape Town"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+execute:
+  warning: false
+  message: false
+---
+
+# Setup
+
+```{r setup}
+library(glmmTMB)
+library(splines)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(DHARMa)
+library(gamlss)
+library(sjPlot)
+
+source(here::here("R", "functions.R"))
+source(here::here("R", "age_grids.R"))
+source(here::here("R", "get_predictions.R"))
+
+feature_name <- "thresh_ratio"
+var_label    <- "Threshold Ratio"
+
+# ---- settings ----
+max_soma_depth_um <- 1500                      # soma depth cut-off (µm)
+alpha_lrt         <- 0.05                      # significance level of the likelihood-ratio tests
+n_sim_dharma      <- 1000                      # simulated residuals per model (DHARMa)
+```
+
+# Load & prepare data
+
+## Core dataset (temporal cortex)
+
+```{r load-human}
+dat_orig <- load_human_ap("threshRatio")
+
+human_prep <- prep_for_modelling(dat_orig, var_scale_factor = 1, species = "human")
+dat_h <- human_prep$dat
+sf_h  <- human_prep$sf
+
+dat_h$var_to_fit <- dat_h$var_name
+
+# Filter extreme soma depths
+dat_h <- subset(dat_h, SomaDepth <= max_soma_depth_um)
+
+cat("Core dataset: n =", nrow(dat_h), "cells from",
+    length(unique(dat_h$SubjectSerial)), "subjects\n")
+cat("BrainArea:", paste(levels(dat_h$BrainArea), collapse = ", "), "\n")
+cat("Age range:", round(range(dat_h$Age), 2), "\n")
+cat("SomaDepth NAs:", sum(is.na(dat_h$SomaDepth)), "\n")
+```
+
+```{r explore-human}
+hist(dat_h$var_name, main = "Raw Threshold Ratio", xlab = var_label)
+plot(dat_h$var_name ~ dat_h$age_scaled, xlab = "Age / 10", ylab = var_label)
+```
+
+# Human - Stepwise model building
+
+## Step 1: Base model - Age shape
+
+> Compare linear age vs natural splines (2 df, 3 df), each with soma depth and a
+> subject random intercept.
+
+```{r h-step1-base}
+h_m0 <- glmmTMB(var_to_fit ~ age_scaled         + soma_depth_scaled + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+h_m1 <- glmmTMB(var_to_fit ~ ns(age_scaled, 2)  + soma_depth_scaled + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+h_m2 <- glmmTMB(var_to_fit ~ ns(age_scaled, 3)  + soma_depth_scaled + (1 | SubjectSerial),
+                 data = dat_h, family = t_family())
+
+a01 <- anova(h_m0, h_m1)
+a12 <- anova(h_m1, h_m2)
+print(a01)
+print(a12)
+```
+
+> **Decision**: Automated selection based on LRT p-values.
+
+```{r h-step1-select}
+p_01 <- a01$`Pr(>Chisq)`[2]
+p_12 <- a12$`Pr(>Chisq)`[2]
+
+if (is.na(p_01) || p_01 >= alpha_lrt) {
+  a02 <- anova(h_m0, h_m2)
+  p_02 <- a02$`Pr(>Chisq)`[2]
+  if (!is.na(p_02) && p_02 < alpha_lrt) {
+    h_best <- h_m2
+    cat(">>> Auto-selected: ns(age, 3) (p_vs_linear =", round(p_02, 4), ")\n")
+  } else {
+    h_best <- h_m0
+    cat(">>> Auto-selected: linear age (p_ns2 =", round(p_01, 4), ", p_ns3 =", round(p_02, 4), ")\n")
+  }
+} else if (is.na(p_12) || p_12 >= alpha_lrt) {
+  h_best <- h_m1
+  cat(">>> Auto-selected: ns(age, 2) (p_ns2_vs_ns3 =", round(p_12, 4), ")\n")
+} else {
+  h_best <- h_m2
+  cat(">>> Auto-selected: ns(age, 3) (p_ns2_vs_ns3 =", round(p_12, 4), ")\n")
+}
+```
+
+## Step 2: Dispersion models
+
+```{r h-step2-dispersion}
+# A candidate without a positive-definite Hessian has no log-likelihood, and its test would
+# read as "not significant". refit_glmmTMB() refits such a candidate (BFGS, then boundary
+# fix) before the tests; the constant-dispersion model too.
+h_disp1 <- refit_glmmTMB(update(h_best, dispformula = ~ age_scaled))
+h_disp2 <- refit_glmmTMB(update(h_best, dispformula = ~ ns(age_scaled, 2)))
+if (!isTRUE(h_best$sdr$pdHess)) h_best <- refit_glmmTMB(update(h_best))
+cat("Optimiser: constant", if (is.null(attr(h_best, "optimizer"))) "nlminb" else attr(h_best, "optimizer"),
+    "| linear", attr(h_disp1, "optimizer"), "| ns(2)", attr(h_disp2, "optimizer"), "\n")
+
+a_d1 <- anova(h_best,  h_disp1)
+a_d2 <- anova(h_disp1, h_disp2)
+print(a_d1)
+print(a_d2)
+```
+
+> **Decision**: Automated selection based on LRT.
+
+```{r h-step2-select}
+p_d1 <- a_d1$`Pr(>Chisq)`[2]
+p_d2 <- a_d2$`Pr(>Chisq)`[2]
+
+if (is.na(p_d1) || p_d1 >= alpha_lrt) {
+  a_d2_base <- anova(h_best, h_disp2)
+  p_d2_base <- a_d2_base$`Pr(>Chisq)`[2]
+  if (!is.na(p_d2_base) && p_d2_base < alpha_lrt) {
+    h_best <- h_disp2
+    cat(">>> Auto-selected: ns(2) dispersion (p_vs_constant =", round(p_d2_base, 4), ")\n")
+  } else {
+    cat(">>> Dispersion: constant (p_linear =", round(p_d1, 4), ", p_ns2 =", round(p_d2_base, 4), ")\n")
+  }
+} else if (is.na(p_d2) || p_d2 >= alpha_lrt) {
+  h_best <- h_disp1
+  cat(">>> Auto-selected: linear dispersion (p_ns2 =", round(p_d2, 4), ")\n")
+} else {
+  h_best <- h_disp2
+  cat(">>> Auto-selected: ns(2) dispersion (p =", round(p_d2, 4), ")\n")
+}
+```
+
+# Core model
+
+```{r final-summary}
+cat("=== Core model (temporal cortex) ===\n")
+summary(h_best)
+
+res_core <- simulateResiduals(h_best, n = n_sim_dharma)
+plot(res_core)
+
+save_model(h_best, feature_name, "human_core.rds")
+save_model_bundle(
+  model          = h_best,
+  dat            = dat_h,
+  response_name  = "var_to_fit",
+  feature_name   = feature_name,
+  filename       = "human_core_bundle.rds",
+  sf             = sf_h,
+  species        = "human",
+  back_transform = "identity"
+)
+
+# Joint Wald test of the age effect at median soma depth (see age_wald_rows()).
+age_rows <- age_wald_rows(h_best, dat_h, feature_name, scale = "original")
+print(age_rows)
+```
+
+## Trajectories
+
+```{r final-fit}
+best_model <- h_best
+age_grid <- age_grid_human
+has_depth  <- "soma_depth_scaled" %in% names(fixef(h_best)$cond)
+
+if (has_depth) {
+  depth_median_scaled <- median(dat_h$soma_depth_scaled)
+  pred.emm <- sjPlot::get_model_data(
+    best_model, type = "emm",
+    terms = c("age_scaled [all]",
+              paste0("soma_depth_scaled [", depth_median_scaled, "]"))
+  )
+} else {
+  pred.emm <- sjPlot::get_model_data(
+    best_model, type = "emm",
+    terms = "age_scaled [all]"
+  )
+}
+
+interpolated <- interpolate_and_transform_scaled(
+  pred.emm, age_scale_factor = sf_h$age_scale_factor, scale_factor = 1,
+  model = best_model, age_grid = age_grid
+)
+
+pred_core_df <- data.frame(
+  Age     = interpolated$age,
+  fit     = interpolated$mean_pred,
+  ci_low  = interpolated$lower_ci,
+  ci_high = interpolated$upper_ci
+)
+
+p_core_fitted <- ggplot() +
+  geom_point(data = dat_h, aes(x = Age, y = var_to_fit),
+             colour = "steelblue", alpha = 0.3, size = 2) +
+  geom_line(data = pred_core_df, aes(x = Age, y = fit), colour = "red", linewidth = 1) +
+  geom_ribbon(data = pred_core_df, aes(x = Age, ymin = ci_low, ymax = ci_high),
+              fill = "red", alpha = 0.15) +
+  labs(x = "Age (years)", y = var_label,
+       title = paste("Core model:", feature_name, "vs age")) +
+  theme_publication()
+
+print(p_core_fitted)
+```
+
+# Summary output
+
+```{r summary-csv}
+old_scipen <- getOption("scipen")
+options(scipen = 999)
+
+core_fixed <- broom.mixed::tidy(h_best, effects = "fixed", conf.int = TRUE) |>
+  mutate(component = "fixed")
+core_ran <- broom.mixed::tidy(h_best, effects = "ran_pars") |>
+  mutate(component = "random")
+core_disp <- tryCatch({
+  disp_coefs <- summary(h_best)$coefficients$disp
+  data.frame(
+    effect    = "fixed",
+    component = "dispersion",
+    term      = rownames(disp_coefs),
+    estimate  = disp_coefs[, "Estimate"],
+    std.error = disp_coefs[, "Std. Error"],
+    statistic = disp_coefs[, "z value"],
+    p.value   = disp_coefs[, "Pr(>|z|)"],
+    row.names = NULL
+  )
+}, error = function(e) NULL)
+
+core_params <- dplyr::bind_rows(core_fixed, core_ran, core_disp) |>
+  mutate(feature = feature_name, scale = "original")
+core_params <- dplyr::bind_rows(core_params, age_rows)
+write.csv(core_params,
+          here::here("output", "human_core_parameters", paste0(feature_name, ".csv")),
+          row.names = FALSE)
+
+options(scipen = old_scipen)
+cat("Saved human core parameters for", feature_name, "\n")
+```
+
+---
+
+# Session info
+
+```{r}
+sessionInfo()
+```

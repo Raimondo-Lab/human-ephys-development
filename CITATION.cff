@@ -1,0 +1,63 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the manuscript listed under preferred-citation."
+title: "Developmental electrophysiology of human and mouse cortical neurons: analysis code"
+type: software
+authors:
+  - family-names: Verhoog
+    given-names: Matthijs B.
+    affiliation: "University of Cape Town"
+  - family-names: Tavares
+    given-names: Jared
+    affiliation: "Department of Statistics, University of Cape Town"
+version: 1.0.0
+repository-code: "https://github.com/Raimondo-Lab/human-ephys-development"
+license: MIT
+preferred-citation:
+  type: article
+  title: "Human neurons undergo protracted functional maturation into adulthood"
+  status: submitted
+  year: 2026
+  authors:
+    - family-names: Verhoog
+      given-names: Matthijs B.
+    - family-names: Hattingh
+      given-names: Roxanne M.
+    - family-names: Scharein
+      given-names: Pia
+    - family-names: Chatiza
+      given-names: Tariro A.
+    - family-names: Samsodien
+      given-names: Nawaal
+    - family-names: Pulani
+      given-names: Yanelisa
+    - family-names: Awala
+      given-names: Amalia N.
+    - family-names: Tavares
+      given-names: Jared
+    - family-names: Mertens
+      given-names: Eline J.
+    - family-names: Kock
+      name-particle: de
+      given-names: Christiaan P. J.
+    - family-names: Kampa
+      given-names: Björn
+    - family-names: Kroon
+      given-names: Tim
+    - family-names: Mansvelder
+      given-names: Huibert D.
+    - family-names: Rohlwink
+      given-names: Ursula K.
+    - family-names: Figaji
+      given-names: Anthony
+    - family-names: Fieggen
+      given-names: Graham
+    - family-names: Tromp
+      given-names: Sean
+    - family-names: Enslin
+      given-names: Johannes M. N.
+    - family-names: Melvill
+      given-names: Roger
+    - family-names: Butler
+      given-names: James
+    - family-names: Raimondo
+      given-names: Joseph V.

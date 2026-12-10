@@ -1,0 +1,15 @@
+"stat","value"
+"W1_common_support_lo_um",749
+"W1_common_support_hi_um",1455
+"W1_n_FREM3",41
+"W1_n_RORB",41
+"W1_rorb_p_depth_adjusted",0.000276151
+"W2_n",181
+"W2_auc_depth_alone",0.662646
+"W2_auc_score_alone",0.89916
+"W2_or_per_sd_score",8.40867
+"W2_p_score_joint",0.0000000000309752
+"W2_p_depth_joint",0.299145
+"W1_rorb_F_depth_adjusted",14.495
+"W1_rorb_F_df1",1
+"W1_rorb_F_df2",79

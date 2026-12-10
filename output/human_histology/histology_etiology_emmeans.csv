@@ -1,0 +1,13 @@
+"measure","EtiologyGrpHisto","n","emmean_um","se","lower_95","upper_95"
+"cortical_thickness","FCD",13,3091.16,127.928,2834.57,3347.75
+"cortical_thickness","HME",3,3030.4,223.126,2582.87,3477.94
+"cortical_thickness","LGT",9,3209.18,117.453,2973.59,3444.76
+"cortical_thickness","MSL",13,3053.54,99.2239,2854.52,3252.56
+"cortical_thickness","MTS",21,3041.5,88.1292,2864.73,3218.26
+"cortical_thickness","NDD",2,3508.95,260.89,2985.67,4032.23
+"l23_thickness","FCD",12,1094.93,64.7624,964.852,1225.01
+"l23_thickness","HME",3,1025.36,110.873,802.669,1248.06
+"l23_thickness","LGT",9,1248.33,57.7868,1132.26,1364.4
+"l23_thickness","MSL",13,1234.81,48.784,1136.83,1332.8
+"l23_thickness","MTS",19,1156.42,45.8023,1064.43,1248.42
+"l23_thickness","NDD",2,1209.53,129.285,949.854,1469.21

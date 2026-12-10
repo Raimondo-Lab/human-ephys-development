@@ -1,0 +1,7 @@
+"feature","contrast","estimate","SE","df","z_ratio","p_value","n_subjects_1","n_subjects_2","optimizer"
+"ap_stability","Acquired_temporal - Developmental",0.0536333996776201,0.0182018870884098,Inf,2.94658457208931,0.0169465177384369,17,23,"nlminb"
+"ap_stability","Acquired_temporal - Other_Unknown",0.00620692466310004,0.0184773742732318,Inf,0.335920275863656,0.986946715312877,17,6,"nlminb"
+"ap_stability","Acquired_temporal - Structural",0.024294599914725,0.0126866420962934,Inf,1.91497480029196,0.221643311736479,17,22,"nlminb"
+"ap_stability","Developmental - Other_Unknown",-0.04742647501452,0.0178589846828695,Inf,-2.65560869538188,0.0395656742089022,23,6,"nlminb"
+"ap_stability","Developmental - Structural",-0.029338799762895,0.0164298488577306,Inf,-1.78570113559447,0.28016850573844,23,22,"nlminb"
+"ap_stability","Other_Unknown - Structural",0.018087675251625,0.0176030728097853,Inf,1.02752942324764,0.733286413228376,6,22,"nlminb"

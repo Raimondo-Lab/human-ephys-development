@@ -1,0 +1,3 @@
+"APnr","rmse","r2","n","n_subjects","scale","n_cells","n_cells_dataset","n_subjects_dataset","feature"
+"1",4.80796044679068,0.0575297701360168,488,68,"original",488,488,68,"threshold"
+"10",6.31066172900066,0.221102109516992,488,68,"original",488,488,68,"threshold"

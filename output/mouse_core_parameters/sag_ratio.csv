@@ -1,0 +1,8 @@
+"effect","component","term","estimate","std.error","statistic","p.value","conf.low","conf.high","group","feature","scale"
+"fixed","fixed","(Intercept)",-2.01245767926174,0.0369722677314706,-54.4315456622303,0,-2.0849219924422,-1.93999336608129,NA,"sag_ratio","log_shift"
+"ran_pars","random","sd__(Intercept)",0.135406276983014,NA,NA,NA,NA,NA,"SubjectSerial","sag_ratio","log_shift"
+"fixed","dispersion","(Intercept)",-0.964330428231557,0.093687439815413,-10.293059882216,0.000000000000000000000000757307772734437,NA,NA,NA,"sag_ratio","log_shift"
+"fixed","dispersion","age_scaled",-0.0205419122627403,0.0232881034590154,-0.882077507895476,0.377734894427563,NA,NA,NA,"sag_ratio","log_shift"
+"age_effect","wald","age_at_median_depth",NA,NA,NA,NA,NA,NA,NA,"sag_ratio","log_shift"
+"model_selection","age_effect","df_age",0,NA,NA,NA,NA,NA,NA,"sag_ratio","log_shift"
+"model_selection","age_effect","eval_depth_um",NA,NA,NA,NA,NA,NA,NA,"sag_ratio","log_shift"

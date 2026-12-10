@@ -1,0 +1,8 @@
+# Directories with no R code; skipped by renv's dependency discovery.
+data/
+models/
+output/
+reports/
+*.html
+*_cache/
+*_files/

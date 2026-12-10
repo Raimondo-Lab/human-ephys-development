@@ -1,0 +1,2 @@
+"scale","rmse","r2","n_cells","n_subjects","n_cells_dataset","n_subjects_dataset","feature"
+"log",0.46345900028918,0.872983316219708,151,42,151,42,"input_resistance"

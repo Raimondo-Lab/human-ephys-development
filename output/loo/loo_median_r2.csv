@@ -1,0 +1,2 @@
+"species","n_features","median_r2","features"
+"human",12,0.190352944142224,"amplitude;ap_stability;basevm;chronaxie;halfwidth;input_resistance;maxdvdt;mindvdt;rheobase;sag_ratio;tau;threshold"

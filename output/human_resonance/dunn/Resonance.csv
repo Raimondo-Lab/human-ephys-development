@@ -1,0 +1,7 @@
+"grouping",".y.","group1","group2","n1","n2","statistic","p","p.adj","p.adj.signif"
+"stage","value","e-state 1","e-state 2",40,95,0.434689,0.663788,0.663788,"ns"
+"stage","value","e-state 1","e-state 3",40,63,-0.459994,0.64552,0.663788,"ns"
+"stage","value","e-state 1","e-state 4",40,20,3.10114,0.00192779,0.00385557,"**"
+"stage","value","e-state 2","e-state 3",95,63,-1.07663,0.281645,0.422468,"ns"
+"stage","value","e-state 2","e-state 4",95,20,3.11904,0.00181441,0.00385557,"**"
+"stage","value","e-state 3","e-state 4",63,20,3.67135,0.000241273,0.00144764,"**"

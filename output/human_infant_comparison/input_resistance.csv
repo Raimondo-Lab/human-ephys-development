@@ -1,0 +1,2 @@
+"Comparison","df","Chisq","p_value","AIC_model1","AIC_model2","BIC_model1","BIC_model2","n_subjects_total","n_cells_total","n_subjects_core","n_cells_core"
+"ns(2) vs ns(3)",1,1.22035001338895,0.269291972689991,892.590348620637,893.369998607248,928.143398674241,933.367179917552,88,629,80,560

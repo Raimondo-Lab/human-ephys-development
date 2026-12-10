@@ -1,0 +1,7 @@
+"feature_a","feature_b","n_cells","both_high","both_low","a_high_b_low","a_low_b_high","n_concordant","pct_concordant"
+"Max ISI ratio","Local variation",479,139,272,39,29,411,85.8
+"Max ISI ratio","Max firing freq.",479,130,295,48,6,425,88.73
+"Max ISI ratio","ISI ratio",479,118,301,60,0,419,87.47
+"Local variation","Max firing freq.",479,124,299,44,12,423,88.31
+"Local variation","ISI ratio",479,112,305,56,6,417,87.06
+"Max firing freq.","ISI ratio",479,118,343,18,0,461,96.24

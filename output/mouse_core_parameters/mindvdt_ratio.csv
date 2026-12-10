@@ -1,0 +1,7 @@
+"effect","component","term","estimate","std.error","statistic","p.value","conf.low","conf.high","group","feature","scale"
+"fixed","fixed","(Intercept)",0.682495146144036,0.0209988036539148,32.5016204443056,0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000101153098211621,0.641338247263935,0.723652045024137,NA,"mindvdt_ratio","original"
+"fixed","fixed","age_scaled",0.00773173710079294,0.00520384840848741,1.48577293069924,0.137339192444255,-0.00246761836084847,0.0179310925624343,NA,"mindvdt_ratio","original"
+"ran_pars","random","sd__(Intercept)",0.069044021529327,NA,NA,NA,NA,NA,"SubjectSerial","mindvdt_ratio","original"
+"age_effect","wald","age_at_median_depth",NA,NA,2.20752120159862,0.137339192444254,NA,NA,"age_scaled","mindvdt_ratio","original"
+"model_selection","age_effect","df_age",1,NA,NA,NA,NA,NA,NA,"mindvdt_ratio","original"
+"model_selection","age_effect","eval_depth_um",NA,NA,NA,NA,NA,NA,NA,"mindvdt_ratio","original"

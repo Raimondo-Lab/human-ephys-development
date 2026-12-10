@@ -1,0 +1,170 @@
+---
+title: "Resonance & cutoff by developmental stage - Human"
+author: "Matthijs Verhoog"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+execute:
+  warning: false
+  message: false
+---
+
+# Overview
+
+Kruskal-Wallis tests, Dunn post-hoc comparisons (Benjamini-Hochberg adjusted) and
+descriptive statistics for resonance frequency, cutoff frequency, sag ratio and ZAP
+impedance across the four slingshot developmental **stages**.
+
+E-states (from `dev_group`): e-states 1 to 4 (3 and 4 are *parallel* terminal fates, not sequential).
+
+## Data provenance
+
+* **`Resonance`, `Cutoff`, `SagRatio`** - from `data/Human_core_dataset.csv` (resonance
+  and cutoff frequency in Hz, sag ratio), keyed by the string `CellSerial`.
+* **`Impedance`** - `data/Human_resonance_impedance.csv`: per-cell ZAP impedance (median
+  across recordings of mean |Z| from DC to cutoff, MΩ), from the resonance analysis
+  (`median_Impedance`).
+* **Impedance profiles Z(f)** - `data/Human_resonance_impedance_profiles.csv`: per-cell
+  impedance magnitude at 200 log-spaced frequencies from 0.5 to 15 Hz, from the resonance
+  analysis (`impedance_data_structured.mat`, `Z_matrix`).
+* **Stage labels** - `clustering/results/human_cluster_data.csv` (`dev_group`).
+
+# Setup
+
+```{r setup}
+library(readr)
+library(dplyr)
+library(tibble)
+library(ggplot2)
+library(rstatix)
+
+source(here::here("R", "functions.R"))
+
+# ---- settings ----
+min_n_cells       <- 5      # minimum cells to run the tests
+sig_digits        <- 6      # significant figures in the written tables
+
+# Stats tables go to one subfolder per type (kruskal, dunn, descriptives).
+out_dir   <- here::here("output", "human_resonance")
+stat_dirs <- file.path(out_dir, c("kruskal", "dunn", "descriptives"))
+for (d in stat_dirs) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+# Writes a stats table rounded to 6 significant figures, in fixed (non-scientific) notation.
+options(scipen = 999)
+write_stat <- function(df, subdir, var) {
+  num <- vapply(df, is.numeric, logical(1))
+  df[num] <- lapply(df[num], signif, digits = sig_digits)
+  write.csv(df, file.path(out_dir, subdir, paste0(var, ".csv")), row.names = FALSE)
+}
+
+stage_dev_levels <- c("e-state 1", "e-state 2",
+                      "e-state 3", "e-state 4")
+stage_labels <- c("e-state 1", "e-state 2", "e-state 3", "e-state 4")
+```
+
+# Load & join
+
+```{r load-join}
+core <- read_csv(here::here("data", "Human_core_dataset.csv"), show_col_types = FALSE) |>
+  select(CellSerial, Resonance, Cutoff, SagRatio)
+
+imp <- read_csv(here::here("data", "Human_resonance_impedance.csv"), show_col_types = FALSE)
+
+stages <- read_csv(here::here("clustering", "results", "human_cluster_data.csv"),
+                   show_col_types = FALSE) |>
+  select(CellSerial, dev_group) |>
+  filter(!is.na(dev_group), dev_group %in% stage_dev_levels) |>
+  mutate(stage = factor(paste("e-state", match(dev_group, stage_dev_levels)),
+                        levels = stage_labels))
+
+# Keeps only stage-labelled cells (the clustering set).
+dat <- core |>
+  left_join(imp,     by = "CellSerial") |>
+  inner_join(stages, by = "CellSerial")
+
+# Data for the MATLAB boxplots, with stage as an integer 1-4.
+readr::write_csv(
+  dat |> transmute(CellSerial, stage = as.integer(stage),
+                   Resonance, Cutoff, SagRatio, Impedance),
+  here::here("output", "human_resonance", "Human_resonance_by_stage.csv"))
+
+cat("Stage-labelled cells:", nrow(dat), "\n")
+dat |> count(stage, .drop = FALSE) |> knitr::kable(caption = "Cells per stage")
+```
+
+# Per-variable stage comparison
+
+```{r var-specs}
+var_specs <- tribble(
+  ~var,        ~label,
+  "Resonance", "Resonance frequency (Hz)",
+  "Cutoff",    "Cutoff frequency (Hz)",
+  "SagRatio",  "Sag ratio",
+  "Impedance", "Impedance (MΩ)"
+)
+
+# One variable -> analysis frame: non-missing value, non-missing stage, drop empty levels.
+get_var_df <- function(spec) {
+  keep <- is.finite(dat[[spec$var]]) & !is.na(dat$stage)
+  tibble(CellSerial = dat$CellSerial[keep],
+         group      = droplevels(dat$stage[keep]),
+         value      = dat[[spec$var]][keep])
+}
+```
+
+```{r per-variable, results='asis'}
+for (i in seq_len(nrow(var_specs))) {
+  spec <- var_specs[i, ]
+  d    <- get_var_df(spec)
+
+  cat("\n\n## ", spec$label, "\n\n")
+
+  if (nrow(d) < min_n_cells || nlevels(d$group) < 2) {
+    cat("_Insufficient data (n =", nrow(d), ")._\n\n"); next
+  }
+
+  kw   <- kruskal_test(d, value ~ group)
+  dunn <- dunn_test(d, value ~ group, p.adjust.method = "BH")
+  desc <- d |>
+    group_by(group) |>
+    summarise(n = dplyr::n(), median = median(value),
+              q25 = quantile(value, 0.25), q75 = quantile(value, 0.75),
+              IQR = q75 - q25, .groups = "drop")
+
+  cat(sprintf("**Kruskal-Wallis:** H = %.2f, df = %d, p = %s\n\n",
+              kw$statistic, kw$df, signif(kw$p, 3)))
+  cat(knitr::kable(desc, digits = 3, caption = "Descriptives by stage"), sep = "\n")
+  cat("\n\n")
+  cat(knitr::kable(
+        dunn[, c("group1", "group2", "n1", "n2", "statistic", "p", "p.adj",
+                 "p.adj.signif")],
+        digits = 3, caption = "Dunn post-hoc (BH-adjusted)"), sep = "\n")
+  cat("\n\n")
+
+  # The boxplots are made in MATLAB.
+  # The `grouping` column (always "stage") matches the io_curves stat files.
+  write_stat(mutate(kw,   grouping = "stage", .before = 1), "kruskal", spec$var)
+  write_stat(mutate(dunn, grouping = "stage", .before = 1), "dunn",    spec$var)
+  write_stat(desc |> mutate(group = as.character(group)) |>
+               mutate(grouping = "stage", .before = 1), "descriptives", spec$var)
+}
+```
+
+# Boxplots (MATLAB)
+
+The per-stage boxplots of the four variables are made in MATLAB from
+`output/human_resonance/Human_resonance_by_stage.csv`.
+
+# Impedance profiles by stage
+
+Each cell's impedance profile Z(f), with the stage mean and the grand mean across the staged
+cells, is plotted per stage in MATLAB from `data/Human_resonance_impedance_profiles.csv`.
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

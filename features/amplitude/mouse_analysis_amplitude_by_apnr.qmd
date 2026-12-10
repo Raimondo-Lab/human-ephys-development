@@ -1,0 +1,472 @@
+---
+title: "AP Amplitude by AP Number (Mouse)"
+author:
+  - name: "Matthijs Verhoog"
+    affiliations:
+      - "Division of Cell Biology, Department of Human Biology, University of Cape Town"
+      - "Neuroscience Institute, University of Cape Town"
+  - name: "Jared Tavares"
+    affiliations: "Department of Statistics, University of Cape Town"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+params:
+  run_cv: true
+execute:
+  warning: false
+  message: false
+---
+
+# Setup
+
+```{r setup}
+library(glmmTMB)
+library(splines)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(DHARMa)
+library(broom.mixed)
+library(zoo)
+
+source(here::here("R", "functions.R"))
+source(here::here("R", "age_grids.R"))
+
+feature_name <- "amplitude"
+var_label    <- "AP Amplitude (mV)"
+
+# ---- settings ----
+age_scale_factor        <- 10     # Age (days) divisor for age_scaled
+soma_depth_scale_factor <- 100    # SomaDepth (µm) divisor for soma_depth_scaled
+n_sim_dharma            <- 1000   # simulated data sets for the DHARMa residual checks
+z95                     <- 1.96   # normal quantile for the 95% confidence bands
+```
+
+# Configuration
+
+```{r config}
+ap_list <- c(1, 10)
+```
+
+# Load & prepare data
+
+## Load and reshape
+
+```{r load-data}
+dat_wide <- read_csv(
+  here::here("data", "Mouse_core_ap_stats.csv"),
+  show_col_types = FALSE
+)
+
+cat("Raw dataset:", nrow(dat_wide), "cells,", ncol(dat_wide), "columns\n")
+```
+
+```{r reshape}
+feat_cols <- paste0("Amplitude", sprintf("%02d", ap_list))
+stopifnot(all(feat_cols %in% names(dat_wide)))
+
+meta_cols <- c("Dataset", "SubjectSerial", "Age", "AgeCat",
+               "BrainArea", "SomaDepth", "CellSerial")
+
+dat_long <- dat_wide |>
+  select(all_of(c(meta_cols, feat_cols))) |>
+  pivot_longer(
+    cols      = all_of(feat_cols),
+    names_to  = "APnr",
+    values_to = "amplitude",
+    names_prefix = "Amplitude",
+    names_transform = list(APnr = as.integer)
+  )
+
+# Carry-forward: fill each cell's missing AP values with its last observed value
+dat_long <- dat_long |>
+  arrange(CellSerial, APnr) |>
+  group_by(CellSerial) |>
+  mutate(
+    imputed   = is.na(amplitude) & any(!is.na(amplitude)),
+    amplitude = zoo::na.locf(amplitude, na.rm = FALSE)
+  ) |>
+  ungroup()
+
+n_imputed <- sum(dat_long$imputed, na.rm = TRUE)
+n_cells_imputed <- length(unique(dat_long$CellSerial[dat_long$imputed]))
+cat("Imputed", n_imputed, "values across", n_cells_imputed, "cells\n")
+
+dat_long <- dat_long |> drop_na(amplitude)
+
+cat("Long format:", nrow(dat_long), "observations from",
+    length(unique(dat_long$CellSerial)), "cells,",
+    length(unique(dat_long$SubjectSerial)), "subjects\n")
+cat("AP numbers:", sort(unique(dat_long$APnr)), "\n")
+cat("Imputed observations:", sum(dat_long$imputed),
+    "of", nrow(dat_long), paste0("(", round(100 * mean(dat_long$imputed), 1), "%)\n"))
+```
+
+## Prepare modelling variables
+
+```{r prep}
+dat_long$age_scaled        <- dat_long$Age / age_scale_factor
+dat_long$soma_depth_scaled <- dat_long$SomaDepth / soma_depth_scale_factor
+
+dat_long$APnr          <- factor(dat_long$APnr)
+dat_long$SubjectSerial <- as.factor(dat_long$SubjectSerial)
+dat_long$CellSerial    <- as.factor(dat_long$CellSerial)
+dat_long$Dataset       <- as.factor(dat_long$Dataset)
+dat_long$BrainArea     <- as.factor(dat_long$BrainArea)
+
+sf_m <- list(
+  age_scale_factor        = age_scale_factor,
+  soma_depth_scale_factor = soma_depth_scale_factor,
+  var_scale_factor        = 1
+)
+
+cat("After prep: n =", nrow(dat_long), "observations from",
+    length(unique(dat_long$CellSerial)), "cells,",
+    length(unique(dat_long$SubjectSerial)), "subjects\n")
+cat("Age range:", round(range(dat_long$Age), 2), "days\n")
+cat("SomaDepth NAs:", sum(is.na(dat_long$SomaDepth)), "\n")
+```
+
+```{r explore}
+hist(dat_long$amplitude, main = "Raw AP Amplitude", xlab = "AP Amplitude (mV)")
+plot(dat_long$amplitude ~ dat_long$age_scaled, xlab = "Age / 10", ylab = "Amplitude (mV)")
+```
+
+```{r explore-apnr}
+ggplot(dat_long, aes(x = Age, y = amplitude, colour = APnr)) +
+  geom_point(alpha = 0.3, size = 1.5) +
+  labs(x = "Age (days)", y = "Amplitude (mV)", colour = "AP #") +
+  theme_publication()
+
+ggplot(dat_long, aes(x = APnr, y = amplitude)) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  labs(x = "AP Number", y = "Amplitude (mV)",
+       title = "Amplitude by AP number") +
+  theme_publication()
+```
+
+# Stepwise model building
+
+## Step 1: Base model, age shape
+
+> Compare linear age with natural splines (2 and 3 df), each interacting with AP number,
+> with random intercepts for cells nested in subjects.
+
+```{r m-step1-base}
+m_m0 <- glmmTMB(amplitude ~ age_scaled * APnr +
+                   (1 | SubjectSerial / CellSerial),
+                 data = dat_long, family = gaussian())
+summary(m_m0)
+
+m_m1 <- glmmTMB(amplitude ~ ns(age_scaled, 2) * APnr +
+                   (1 | SubjectSerial / CellSerial),
+                 data = dat_long, family = gaussian())
+summary(m_m1)
+
+m_m2 <- glmmTMB(amplitude ~ ns(age_scaled, 3) * APnr +
+                   (1 | SubjectSerial / CellSerial),
+                 data = dat_long, family = gaussian())
+summary(m_m2)
+
+anova(m_m0, m_m1)
+anova(m_m1, m_m2)
+anova(m_m0, m_m2)
+```
+
+> **Decision**: Select the age shape by AIC and likelihood-ratio tests.
+
+```{r m-step1-select}
+m_best <- m_m2
+```
+
+## Step 2: Fixed factor, soma depth
+
+```{r m-step2-depth}
+m_m3 <- update(m_best, . ~ . + soma_depth_scaled)
+summary(m_m3)
+```
+
+> **Decision**: Soma depth is not added to the model.
+
+```{r m-step2-select}
+m_best <- m_best
+```
+
+## Step 3: Dispersion models
+
+```{r m-step3-dispersion}
+m_disp1 <- update(m_best, dispformula = ~ age_scaled)
+summary(m_disp1)
+
+m_disp1.1 <- update(m_best, dispformula = ~ age_scaled + APnr)
+summary(m_disp1.1)
+
+m_disp2 <- update(m_best, dispformula = ~ ns(age_scaled, 2))
+summary(m_disp2)
+
+m_disp2.1 <- update(m_best, dispformula = ~ ns(age_scaled, 2) + APnr)
+summary(m_disp2.1)
+
+anova(m_best,  m_disp1)
+anova(m_disp1, m_disp2)
+anova(m_best,  m_disp2)
+anova(m_disp1,  m_disp1.1)
+anova(m_disp2,  m_disp2.1)
+anova(m_disp1.1,  m_disp2.1)
+```
+
+> **Decision**: Select the dispersion term by AIC and likelihood-ratio tests.
+
+```{r m-step3-select}
+m_best <- m_disp2
+```
+
+# Core model
+
+> Summarise the selected model, check its residuals with DHARMa (per observation and per
+> cell), save the model and its bundle, and run the joint Wald test of the age effect.
+
+```{r final-summary}
+cat("=== Core model (AP amplitude by AP number, mouse) ===\n")
+summary(m_best)
+
+res_core <- simulateResiduals(m_best, n = n_sim_dharma)
+plot(res_core)
+
+res_grouped <- recalculateResiduals(res_core, group = dat_long$CellSerial)
+plot(res_grouped)
+
+save_model(m_best, feature_name, "mouse_core_by_apnr.rds")
+save_model_bundle(
+  model          = m_best,
+  dat            = dat_long,
+  response_name  = "amplitude",
+  feature_name   = feature_name,
+  filename       = "mouse_core_by_apnr_bundle.rds",
+  sf             = sf_m,
+  species        = "mouse",
+  back_transform = "identity"
+)
+
+# Joint Wald test of the age effect at median soma depth (see age_wald_rows()).
+age_rows <- age_wald_rows(m_best, dat_long, feature_name, scale = "original", analysis = "by_apnr")
+print(age_rows)
+```
+
+## Trajectories
+
+> Predict the population age trajectories of AP 1 and AP 10 with their 95% confidence bands.
+
+```{r final-trajectories}
+age_grid <- age_grid_mouse
+
+ap_plot_list <- as.character(ap_list)
+
+ap_preds <- lapply(ap_plot_list, function(ap) {
+  nd <- data.frame(
+    age_scaled        = age_grid,
+    APnr              = factor(ap, levels = levels(dat_long$APnr))
+  )
+  p <- predict(m_best, newdata = nd, re.form = NA, se.fit = TRUE)
+  data.frame(
+    Age     = age_grid * sf_m$age_scale_factor,
+    fit     = p$fit,
+    ci_low  = p$fit - z95 * p$se.fit,
+    ci_high = p$fit + z95 * p$se.fit,
+    APnr    = ap
+  )
+})
+pred_df <- do.call(rbind, ap_preds)
+pred_df$APnr <- factor(pred_df$APnr, levels = ap_plot_list)
+
+dat_plot <- dat_long |> filter(APnr %in% ap_plot_list)
+
+p_fitted <- ggplot() +
+  geom_point(data = dat_plot,
+             aes(x = Age, y = amplitude, colour = APnr),
+             alpha = 0.2, size = 1) +
+  geom_ribbon(data = pred_df,
+              aes(x = Age, ymin = ci_low, ymax = ci_high, fill = APnr),
+              alpha = 0.15) +
+  geom_line(data = pred_df,
+            aes(x = Age, y = fit, colour = APnr),
+            linewidth = 1) +
+  labs(x = "Age (days)", y = var_label,
+       title = "Core model: AP amplitude vs age by AP number (mouse)",
+       colour = "AP #", fill = "AP #") +
+  theme_publication()
+
+print(p_fitted)
+```
+
+# Leave-one-subject-out cross-validation
+
+> For each subject, refit the core model on the other subjects and predict the held-out
+> subject's values at population level. Report RMSE and R² per AP number and save the
+> per-fold trajectories of AP 1.
+
+```{r loo-cv}
+#| eval: !expr params$run_cv
+subjects <- unique(dat_long$SubjectSerial)
+cat("LOO-CV across", length(subjects), "subjects\n")
+
+loo_results <- lapply(seq_along(subjects), function(i) {
+  subj <- subjects[i]
+  dat_train <- dat_long |> filter(SubjectSerial != subj)
+  dat_test  <- dat_long |> filter(SubjectSerial == subj)
+
+  m_loo <- tryCatch(
+    update(m_best, data = dat_train),
+    error = function(e) NULL
+  )
+
+  # Keep the fold only if its fit is at a proper optimum (see loo_fold_rule())
+  m_loo <- loo_fold_rule(m_loo)
+  if (is.null(m_loo)) return(NULL)
+
+  # Predict held-out subject for each AP level (population-level, no RE)
+  ap_cell_preds <- lapply(levels(dat_long$APnr), function(ap_level) {
+    dat_test_ap <- dat_test |> filter(APnr == ap_level)
+    if (nrow(dat_test_ap) == 0) return(NULL)
+    pred <- predict(m_loo, newdata = dat_test_ap, re.form = NA, se.fit = TRUE)
+    data.frame(
+      SubjectSerial  = subj,
+      Age            = dat_test_ap$Age,
+      observed       = dat_test_ap$amplitude,
+      predicted      = pred$fit,
+      pred_se        = pred$se.fit,
+      APnr           = ap_level
+    )
+  })
+
+  # Curve-stability grid prediction for AP1
+  newdata_loo_fold <- data.frame(
+    age_scaled = age_grid,
+    APnr       = factor(levels(dat_long$APnr)[1], levels = levels(dat_long$APnr))
+  )
+  curve_pred <- predict(m_loo, newdata = newdata_loo_fold, re.form = NA)
+
+  list(
+    cells = bind_rows(ap_cell_preds),
+    curve = data.frame(
+      age_scaled = age_grid,
+      fit        = as.numeric(curve_pred),
+      Age        = age_grid * sf_m$age_scale_factor,
+      left_out   = as.character(subj)
+    )
+  )
+})
+
+loo_df   <- bind_rows(lapply(loo_results, `[[`, "cells"))
+curve_df <- bind_rows(lapply(loo_results, `[[`, "curve"))
+loo_df$residual <- loo_df$observed - loo_df$predicted
+
+# Per-AP summary statistics
+loo_stats <- loo_df |>
+  group_by(APnr) |>
+  summarise(
+    rmse = sqrt(mean(residual^2)),
+    r2   = cor(observed, predicted)^2,
+    n    = n(),
+    n_subjects = n_distinct(SubjectSerial),  # subjects predicted at this AP number
+    .groups = "drop"
+  ) |>
+  mutate(
+    scale      = "original",
+    n_cells    = n,                          # cells predicted at this AP number
+    n_cells_dataset    = length(unique(dat_long$CellSerial)),
+    n_subjects_dataset = length(unique(dat_long$SubjectSerial)),
+    feature    = feature_name
+  )
+
+cat("\n--- LOO-CV results per AP (original scale) ---\n")
+print(as.data.frame(loo_stats), row.names = FALSE)
+
+loo_out_dir <- here::here("models", feature_name)
+if (!dir.exists(loo_out_dir)) dir.create(loo_out_dir, recursive = TRUE)
+saveRDS(
+  list(loo_df = loo_df, curve_df = curve_df, stats = loo_stats),
+  file.path(loo_out_dir, "mouse_by_apnr_loo_cv_data.rds")
+)
+write.csv(loo_stats,
+          here::here("output", "loo", paste0(feature_name, "_by_apnr_mouse.csv")),
+          row.names = FALSE)
+```
+
+```{r loo-cv-plots}
+#| eval: !expr params$run_cv
+loo_subtitle <- paste(
+  paste0("AP", loo_stats$APnr, ": R²=", round(loo_stats$r2, 3)),
+  collapse = "  |  "
+)
+
+p_loo <- ggplot(loo_df, aes(x = predicted, y = observed, colour = APnr)) +
+  geom_point(alpha = 0.3, size = 1.5) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", colour = "red") +
+  labs(x = "Predicted Amplitude (mV)", y = "Observed Amplitude (mV)",
+       title = "LOO-CV: observed vs predicted amplitude by AP number (mouse)",
+       subtitle = loo_subtitle,
+       colour = "AP #") +
+  theme_publication()
+
+print(p_loo)
+
+p_loo_resid <- ggplot(loo_df, aes(x = Age, y = residual, colour = APnr)) +
+  geom_point(alpha = 0.3, size = 1.5) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +
+  geom_smooth(method = "loess", se = TRUE, linewidth = 0.7) +
+  labs(x = "Age (days)", y = "Residual (observed - predicted)",
+       title = "LOO-CV residuals by age (mouse)",
+       colour = "AP #") +
+  theme_publication()
+
+print(p_loo_resid)
+```
+
+# Summary output
+
+> Write the fixed, random and dispersion parameters, with the age Wald test, to `output/`.
+
+```{r summary-csv}
+old_scipen <- getOption("scipen")
+options(scipen = 999)
+
+core_fixed <- broom.mixed::tidy(m_best, effects = "fixed", conf.int = TRUE) |>
+  mutate(component = "fixed")
+core_ran <- broom.mixed::tidy(m_best, effects = "ran_pars") |>
+  mutate(component = "random")
+core_disp <- tryCatch({
+  disp_coefs <- summary(m_best)$coefficients$disp
+  data.frame(
+    effect    = "fixed",
+    component = "dispersion",
+    term      = rownames(disp_coefs),
+    estimate  = disp_coefs[, "Estimate"],
+    std.error = disp_coefs[, "Std. Error"],
+    statistic = disp_coefs[, "z value"],
+    p.value   = disp_coefs[, "Pr(>|z|)"],
+    row.names = NULL
+  )
+}, error = function(e) NULL)
+core_params <- dplyr::bind_rows(core_fixed, core_ran, core_disp) |>
+  mutate(feature = feature_name, scale = "original", analysis = "by_apnr")
+core_params <- dplyr::bind_rows(core_params, age_rows)
+write.csv(core_params,
+          here::here("output", "mouse_core_parameters", paste0(feature_name, "_by_apnr.csv")),
+          row.names = FALSE)
+
+cat("All summary CSVs saved for", feature_name, "(by APnr, mouse)\n")
+options(scipen = old_scipen)
+```
+
+---
+
+# Session info
+
+```{r}
+sessionInfo()
+```

@@ -1,0 +1,463 @@
+---
+title: "Patch-seq t-type mapping & deep-type signature classifier (human)"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+---
+
+Assigns a putative transcriptomic identity to the two adult endpoints, e-states 3 and 4, with the human MTG Patch-seq reference (Berg et al. 2021), in two directions: prong 1 projects the reference neurons into our PCA space, and prong 2 trains a classifier on reference t-types and applies it to our endpoint cells. Reads the clustering outputs in `clustering/results/`.
+
+# Setup
+
+Classifier settings, the Patch-seq reference cells (Include set, five t-types) and our two adult endpoints (e-states 3 and 4).
+
+```{r}
+#| label: setup
+suppressMessages({
+  library(readr); library(dplyr); library(ggplot2)
+  library(randomForestSRC); library(here)
+})
+
+set.seed(11)
+RF_SEED <- -1      # rfsrc: negative integer = fixed seed
+NTREE   <- 1000
+K_PC    <- 3       # classifier space: the first 3 PCs
+ABSTAIN <- 2/3     # hard call only if >= 2/3 of trees agree; else "unclassified"
+NTREE_ORIGIN   <- 500    # trees of the origin-check forest
+BATCH_MARGIN   <- 0.10   # origin-check OOB accuracy above the majority rate that flags a batch effect
+DEPTH_CAP_UM   <- 1200   # depth cap (um): alignment cells and the depth-matched subset
+FREM3_SPLIT_UM <- 450    # depth (um) splitting FREM3 for the imputation before the projection
+
+res_out <- here("clustering", "patchseq", "results")
+dir.create(res_out, recursive = TRUE, showWarnings = FALSE)
+
+cls_cols <- c(superficial = "#2E6DB4", deep = "#E02B20", unclassified = "#BEBEBE")
+```
+
+```{r}
+#| label: load-data
+# the 21 clustering features; the classifier drops Chronaxie and LocalVariation, the projection keeps all 21
+config     <- read.csv(here("data", "Vars2cluster.csv"), stringsAsFactors = FALSE)
+clust_vars <- config$VariableNames[config$FeatureSet == TRUE]
+log_all    <- config$VariableNames[config$LogTransform == TRUE]
+rf_vars    <- setdiff(clust_vars, c("Chronaxie", "LocalVariation"))
+rf_log     <- intersect(log_all, rf_vars)
+dom_map    <- setNames(config$EphysDomain, config$VariableNames)
+dom_ord    <- c("Passive properties", "Excitability", "AP waveform", "AP stability",
+                "Firing properties")
+
+ren <- c(Ri = "ri", Tau = "tau", SagRatio = "sag_ratio", IsiRatio = "ISIratio",
+         MaxRatio = "MaxISIratio", EarlySpikeProportion = "EarlySpikeProp")
+psd <- suppressMessages(read_csv(here("data", "Human_patchseq_dataset.csv"), show_col_types = FALSE))
+ren <- ren[ren %in% names(psd)]
+psd <- rename(psd, !!!ren)
+psa <- suppressMessages(read_csv(here("data", "Human_patchseq_ap_stats.csv"), show_col_types = FALSE))
+
+# the Include set
+ps <- left_join(psd, psa, by = "CellSerial") |>
+  filter(Include %in% c(TRUE, 1, "TRUE", "Yes", "yes"))
+ncn <- intersect(c(clust_vars, "depth_from_pia_um"), names(ps))
+ps  <- mutate(ps, across(all_of(ncn), ~ suppressWarnings(as.numeric(.))))
+
+ty <- rep(NA_character_, nrow(ps)); tt <- ps$Ttype
+ty[grepl("LAMP5",   tt)] <- "LAMP5";   ty[grepl("GLP2R",   tt)] <- "GLP2R"
+ty[grepl("FREM3",   tt)] <- "FREM3";   ty[grepl("COL22A1", tt)] <- "COL22A1"
+ty[grepl("CARM1P1", tt)] <- "CARM1P1"
+ps$type <- ty
+ps <- ps[!is.na(ps$type), ]
+d  <- ps$depth_from_pia_um
+cat(sprintf("Patch-seq (Include only): %d cells | age %.0f-%.0f y | depth max %.0f um\n",
+            nrow(ps), min(ps$Age, na.rm = TRUE), max(ps$Age, na.rm = TRUE), max(d, na.rm = TRUE)))
+print(table(ps$type))
+
+# FREM3 depth terciles (the landing bins).
+frem_d <- d[ps$type == "FREM3" & is.finite(d)]
+P33 <- unname(quantile(frem_d, 1/3)); P67 <- unname(quantile(frem_d, 2/3))
+cat(sprintf("FREM3 depth terciles: P33 = %.0f um, P67 = %.0f um\n", P33, P67))
+
+# Our cells: full clustered dataset (grey background, PCA basis) + the two adult endpoints, e-states 3 and 4.
+ref <- suppressMessages(read_csv(here("clustering", "results", "human_cluster_data.csv"),
+                                 show_col_types = FALSE))
+our <- ref |>
+  filter(dev_group %in% c("e-state 3", "e-state 4")) |>
+  mutate(ep = dev_group)
+cat(sprintf("Endpoint cells: %d (e-state 3 %d, e-state 4 %d)\n",
+            nrow(our), sum(our$ep == "e-state 3"), sum(our$ep == "e-state 4")))
+```
+
+# Prong 1 — projection onto the developmental landscape
+
+Reference neurons are aligned per feature to our adults (median and IQR, on the log scale where flagged), projected through the scaling and PCA rotation of the clustering, and assigned to the nearest e-state centroid in PC1–3. The alignment parameters come from the reference cells at most 1200 µm deep; all cells are projected.
+
+```{r}
+#| label: prong1-project
+pm  <- readRDS(here("clustering", "results", "projection_models.rds"))
+sc_ <- pm$scale_center; ss_ <- pm$scale_sd; rot <- pm$pca_rotation; pcc <- pm$pca_center
+if (is.null(names(sc_))) { names(sc_) <- clust_vars; names(ss_) <- clust_vars
+                           names(pcc) <- clust_vars; rownames(rot) <- clust_vars }
+proj_vars <- rownames(rot)
+proj_log  <- intersect(log_all, proj_vars)
+stopifnot(length(setdiff(proj_vars, names(ps))) == 0)
+
+# Chronaxie and Rheobase imputed by the within-type median (FREM3 split at 450 um), for the projection only
+psP  <- ps
+igrp <- psP$type
+igrp[psP$type == "FREM3"] <- ifelse(!is.na(d) & d <= FREM3_SPLIT_UM, "FREM3-s", "FREM3-d")[psP$type == "FREM3"]
+for (f in intersect(c("Chronaxie", "Rheobase"), proj_vars)) {
+  n_na <- sum(is.na(psP[[f]]))
+  m <- ave(psP[[f]], igrp, FUN = function(x) median(x, na.rm = TRUE))
+  psP[[f]][is.na(psP[[f]])] <- m[is.na(psP[[f]])]
+  cat(sprintf("imputed %-9s %d / %d cells (rescues them for the projection)\n", f, n_na, nrow(psP)))
+}
+
+le <- is.finite(d) & d <= DEPTH_CAP_UM  # cells that set the alignment parameters
+Xm <- matrix(NA_real_, nrow(psP), length(proj_vars), dimnames = list(NULL, proj_vars))
+ref_ad <- filter(ref, AgeCat == "Adulthood")
+for (f in proj_vars) {                   # adult-anchored median/IQR alignment, log scale where flagged
+  lg <- f %in% proj_log
+  xn <- psP[[f]];    if (lg) { xn[!is.na(xn) & xn <= 0] <- NA; xn <- log(xn) }
+  xr <- ref_ad[[f]]; if (lg) { xr[!is.na(xr) & xr <= 0] <- NA; xr <- log(xr) }
+  med_n <- median(xn[le], na.rm = TRUE); iqr_n <- IQR(xn[le], na.rm = TRUE)
+  med_r <- median(xr, na.rm = TRUE);     iqr_r <- IQR(xr, na.rm = TRUE)
+  Xm[, f] <- if (is.finite(iqr_n) && iqr_n > 0 && is.finite(iqr_r) && iqr_r > 0)
+    (xn - med_n) / iqr_n * iqr_r + med_r else xn - med_n + med_r
+}
+Xs   <- sweep(sweep(Xm, 2, sc_[proj_vars], "-"), 2, ss_[proj_vars], "/")
+pcp  <- sweep(Xs, 2, pcc[proj_vars], "-") %*% rot[proj_vars, ]
+# cells without depth are projected too (depth only bins FREM3 and sets the capped subset)
+keep <- is.finite(pcp[, 1]) & is.finite(pcp[, 2]) & is.finite(pcp[, 3])
+projF <- data.frame(CellSerial = as.character(psP$CellSerial), type = psP$type,
+                    depth = d, PC1 = pcp[, 1], PC2 = pcp[, 2], PC3 = pcp[, 3])[keep, ]
+
+# nearest e-state centroid (centroids from human_cluster_data.csv)
+refc <- ref[!is.na(ref$dev_group), ]
+stg  <- c("e-state 1", "e-state 2", "e-state 3", "e-state 4")
+cent <- t(sapply(stg, function(g) colMeans(refc[refc$dev_group == g, c("PC1", "PC2", "PC3")])))
+projF$stage <- stg[apply(as.matrix(projF[, c("PC1", "PC2", "PC3")]), 1, function(r)
+  which.min(rowSums(sweep(cent, 2, r, "-")^2)))]
+projF$stage <- factor(projF$stage, levels = stg)
+```
+
+## The alignment, visualised
+
+Each feature, grouped by physiological domain, in z units of our adults (0 = our adult mean): our adults, and the Patch-seq cells before and after alignment.
+
+```{r}
+#| label: prong1-harmonisation
+tomod <- function(df) {                       # raw features -> modelling scale (log where flagged)
+  M <- as.matrix(sapply(df[, proj_vars], as.numeric)); colnames(M) <- proj_vars
+  for (v in proj_log) M[, v] <- log(replace(M[, v], !is.na(M[, v]) & M[, v] <= 0, NA))
+  M[!is.finite(M) & !is.na(M)] <- NA
+  M
+}
+# display units: z by our adults' mean and SD per feature
+Mref  <- tomod(ref_ad)
+ad_mu <- colMeans(Mref, na.rm = TRUE)
+ad_sd <- apply(Mref, 2, sd, na.rm = TRUE)
+azs <- function(M) sweep(sweep(M[, proj_vars, drop = FALSE], 2, ad_mu[proj_vars], "-"),
+                         2, ad_sd[proj_vars], "/")
+Zsrc <- list("our adults"        = azs(Mref),
+             "Patch-seq raw"     = azs(tomod(psP)),
+             "Patch-seq aligned" = azs(Xm))
+hl <- bind_rows(lapply(names(Zsrc), function(s)
+  data.frame(source = s, feature = rep(proj_vars, each = nrow(Zsrc[[s]])),
+             z = as.vector(Zsrc[[s]]))))
+hl <- hl[is.finite(hl$z), ]
+hl$source  <- factor(hl$source, levels = names(Zsrc))
+hl$domain  <- factor(dom_map[hl$feature], levels = dom_ord)
+feat_ord   <- unlist(lapply(dom_ord, function(dm) proj_vars[dom_map[proj_vars] == dm]))
+hl$feature <- factor(hl$feature, levels = rev(feat_ord))
+# Long-format z values, read by the supplementary harmonisation figure.
+hl$feat_rank <- match(as.character(hl$feature), rev(levels(hl$feature)))
+write.csv(hl[, c("source", "domain", "feature", "feat_rank", "z")],
+          file.path(res_out, "patchseq_harmonisation_z.csv"), row.names = FALSE)
+
+gap <- sapply(proj_vars, function(f) median(Zsrc[[3]][, f], na.rm = TRUE) -
+                                     median(Zsrc[[1]][, f], na.rm = TRUE))
+spr <- sapply(proj_vars, function(f) IQR(Zsrc[[3]][, f], na.rm = TRUE) /
+                                     IQR(Zsrc[[1]][, f], na.rm = TRUE))
+cat(sprintf("Residual location gap: max |median diff| = %.2f z\n", max(abs(gap))))
+cat(sprintf("Spread ratio aligned/ours: median %.2f (range %.2f-%.2f)\n",
+            median(spr), min(spr), max(spr)))
+```
+
+```{r}
+#| label: prong1-harmonisation-figure
+#| fig-width: 10
+#| fig-height: 12
+p_harm <- ggplot(hl, aes(z, feature, fill = source)) +
+  geom_boxplot(outlier.size = 0.4, outlier.alpha = 0.2, linewidth = 0.3,
+               position = position_dodge(0.78), width = 0.68) +
+  geom_vline(xintercept = 0, colour = "grey40", linewidth = 0.3) +
+  scale_fill_manual(values = c("our adults" = "grey60", "Patch-seq raw" = "#E08214",
+                               "Patch-seq aligned" = "#2E6DB4"), name = NULL) +
+  coord_cartesian(xlim = c(-6, 6)) +
+  facet_grid(domain ~ ., scales = "free_y", space = "free_y") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", strip.text.y = element_text(angle = 0)) +
+  labs(title = "Adult-anchored alignment, by physiological domain",
+       subtitle = "our-ADULT z units (target at 0); aligned Patch-seq (blue) should sit on the target (grey)",
+       caption = "display clipped at +/-6 z",
+       x = "z (our adult scale)", y = NULL)
+print(p_harm)
+```
+
+```{r}
+#| label: prong1-landing
+# FREM3 binned by depth tercile; FREM3 cells without depth are kept as their own bin
+binT <- ifelse(projF$type == "FREM3",
+               ifelse(!is.finite(projF$depth), "FREM3-nodepth",
+               ifelse(projF$depth <= P33, "FREM3-shallow",
+               ifelse(projF$depth >  P67, "FREM3-deep", "FREM3-middle"))), projF$type)
+ordT <- c("LAMP5", "GLP2R", "FREM3-shallow", "FREM3-middle", "FREM3-deep", "FREM3-nodepth",
+          "CARM1P1", "COL22A1")
+capF <- is.finite(projF$depth) & projF$depth <= DEPTH_CAP_UM
+sup_bins <- c("LAMP5", "GLP2R", "FREM3-shallow")
+dep_bins <- c("FREM3-deep", "CARM1P1", "COL22A1")
+projF$bin  <- factor(binT, levels = ordT)
+projF$grp2 <- ifelse(binT %in% sup_bins, "superficial",
+              ifelse(binT %in% dep_bins, "deep", "FREM3 mid / no depth"))
+
+cat(sprintf("Projected: %d cells (%d beyond 1200 um, %d without recorded depth; RORB %d)\n\n",
+            nrow(projF), sum(is.finite(projF$depth) & projF$depth > DEPTH_CAP_UM),
+            sum(!is.finite(projF$depth)),
+            sum(projF$type %in% c("COL22A1", "CARM1P1"))))
+cat("--- Landing (uncapped, FREM3 terciles) ---\n")
+print(table(factor(binT, levels = ordT), projF$stage))
+write.csv(projF, file.path(res_out, "patchseq_projection_uncapped.csv"), row.names = FALSE)
+
+# Landing counts on the depth-matched subset (<= 1200 um): t-type bin x e-state.
+land_capped <- as.data.frame(table(bin = factor(binT[capF], levels = ordT),
+                                   stage = factor(projF$stage[capF], levels = stg)),
+                             responseName = "n", stringsAsFactors = FALSE)
+land_capped$group <- ifelse(land_capped$bin %in% sup_bins, "superficial",
+                     ifelse(land_capped$bin %in% dep_bins, "deep", "FREM3 mid / no depth"))
+write.csv(land_capped, file.path(res_out, "patchseq_landing_capped_counts.csv"), row.names = FALSE)
+```
+
+# Prong 2 — reference-trained classifier
+
+A random forest separates LAMP5 from RORB (COL22A1 + CARM1P1) reference cells (design B), with FREM3 and GLP2R held out. Its output, the deep-type signature score, is applied to our endpoint cells ("deep" names the transcriptomic family, not soma depth).
+
+```{r}
+#| label: prong2-design
+designs <- list(
+  B = list(sup   = which(ps$type == "LAMP5"),
+           dep   = which(ps$type %in% c("COL22A1", "CARM1P1")),
+           query = which(ps$type %in% c("FREM3", "GLP2R"))))
+cat(sprintf("B: %d sup / %d deep\n", length(designs$B$sup), length(designs$B$dep)))
+```
+
+```{r}
+#| label: prong2-harmonise
+# harmonisation: log where flagged, then z-scored within each dataset; impm() fills missing values with
+# the column mean
+harm <- function(X) {
+  M <- as.matrix(sapply(X[, rf_vars], as.numeric)); colnames(M) <- rf_vars
+  for (v in rf_log) M[, v] <- log(M[, v])
+  M[!is.finite(M) & !is.na(M)] <- NA
+  mu <- apply(M, 2, mean, na.rm = TRUE); s <- apply(M, 2, sd, na.rm = TRUE)
+  sweep(sweep(M, 2, mu, "-"), 2, s, "/")
+}
+impm <- function(M) {
+  for (j in seq_len(ncol(M))) {
+    m <- mean(M[, j], na.rm = TRUE)
+    M[is.na(M[, j]), j] <- if (is.finite(m)) m else 0
+  }
+  M
+}
+Hps  <- harm(ps)
+Hour <- harm(our)
+```
+
+## Origin check: Patch-seq vs our cells
+
+A random forest tries to tell Patch-seq from our cells, in the 3-PC space and in the 19-feature space; out-of-bag accuracy more than 0.10 above the majority rate flags a batch effect.
+
+```{r}
+#| label: prong2-origin
+origin_check <- function(Hp, Ho, space, idx) {
+  Mtr <- impm(as.matrix(Hp)[idx, , drop = FALSE]); Mour <- impm(as.matrix(Ho))
+  if (identical(space, "pca3")) {
+    pca <- prcomp(rbind(Mtr, Mour), center = TRUE, scale. = FALSE)
+    Z   <- pca$x[, seq_len(K_PC), drop = FALSE]
+    colnames(Z) <- paste0("PC", seq_len(K_PC))
+  } else Z <- rbind(Mtr, Mour)
+  df <- as.data.frame(Z)
+  df$origin <- factor(rep(c("patchseq", "ours"), c(nrow(Mtr), nrow(Mour))))
+  rf <- rfsrc(origin ~ ., df, ntree = NTREE_ORIGIN, na.action = "na.impute", seed = RF_SEED)
+  c(oob = unname(1 - tail(rf$err.rate[, 1], 1)),
+    maj = unname(max(table(df$origin)) / nrow(df)))
+}
+idx_sets <- list("designB-train" = c(designs$B$sup, designs$B$dep),
+                 "all-patchseq"  = seq_len(nrow(ps)))
+oc <- list()
+for (cs in names(idx_sets)) for (sp in c("pca3", "features")) {
+  r <- origin_check(Hps, Hour, sp, idx_sets[[cs]])
+  oc[[length(oc) + 1]] <- data.frame(cells = cs, space = sp,
+                                     origin_oob = round(r["oob"], 3),
+                                     majority = round(r["maj"], 3),
+                                     excess = round(r["oob"] - r["maj"], 3),
+                                     verdict = ifelse(r["oob"] > r["maj"] + BATCH_MARGIN,
+                                                      "BATCH EFFECT", "ok"))
+}
+print(bind_rows(oc), row.names = FALSE)
+```
+
+## Fit
+
+The forest in the first 3 PCs of a PCA pooled over the training cells and our endpoint cells, with class weights; its out-of-bag accuracy.
+
+```{r}
+#| label: prong2-fit
+fit_design <- function(dsg) {
+  tr_i   <- c(dsg$sup, dsg$dep)
+  tr_lab <- c(rep("superficial", length(dsg$sup)), rep("deep", length(dsg$dep)))
+  Mtr  <- impm(as.matrix(Hps)[tr_i, , drop = FALSE])
+  Mour <- impm(Hour)
+  Mq   <- impm(as.matrix(Hps)[dsg$query, , drop = FALSE])
+  # pooled unlabelled PCA = shared basis
+  pca  <- prcomp(rbind(Mtr, Mour), center = TRUE, scale. = FALSE)
+  nms  <- paste0("PC", seq_len(K_PC))
+  Xtr  <- pca$x[seq_len(nrow(Mtr)), seq_len(K_PC), drop = FALSE]
+  Xour <- pca$x[(nrow(Mtr) + 1):nrow(pca$x), seq_len(K_PC), drop = FALSE]
+  Xq   <- predict(pca, Mq)[, seq_len(K_PC), drop = FALSE]
+  colnames(Xtr) <- colnames(Xour) <- colnames(Xq) <- nms
+  tdf <- as.data.frame(Xtr)
+  tdf$cls <- factor(tr_lab, levels = c("superficial", "deep"))
+  wt <- as.numeric(1 / table(tdf$cls)[as.character(tdf$cls)])
+  rf <- rfsrc(cls ~ ., tdf, ntree = NTREE, case.wt = wt,
+              na.action = "na.impute", seed = RF_SEED)
+  pp <- function(X) predict(rf, as.data.frame(X))$predicted[, "deep"]
+  list(rf = rf, train_i = tr_i,
+       oob      = 1 - tail(rf$err.rate[, 1], 1),
+       oob_deep = rf$predicted.oob[, "deep"],
+       q_deep   = pp(Xq),
+       our_deep = pp(Xour))
+}
+hard_call <- function(p) factor(ifelse(p >= ABSTAIN, "deep",
+                              ifelse(p <= 1 - ABSTAIN, "superficial", "unclassified")),
+                                levels = c("superficial", "deep", "unclassified"))
+
+pcB <- fit_design(designs$B)
+cat(sprintf("Design B, 3 PCs: %d training cells, OOB accuracy %.3f\n",
+            length(pcB$train_i), pcB$oob))
+```
+
+## Endpoint assignment
+
+The deep-type signature score of each endpoint cell and its call: deep or superficial when at least two thirds of the trees agree, unclassified otherwise.
+
+```{r}
+#| label: prong2-endpoints
+our$score <- pcB$our_deep
+our$call  <- hard_call(our$score)
+cat("=== Endpoint composition, 2/3 vote ===\n")
+print(table(endpoint = our$ep, call = our$call))
+```
+
+```{r}
+#| label: prong2-scores
+# Deep-type signature scores and calls per cell (design B / pca3): trained reference cells
+# (OOB score), held-out cells and our endpoint cells.
+scores_out <- bind_rows(
+  data.frame(source = "patchseq", role = "trained",
+             group = ifelse(ps$type[pcB$train_i] == "LAMP5", "LAMP5", "RORB"),
+             CellSerial = as.character(ps$CellSerial)[pcB$train_i],
+             depth_um = d[pcB$train_i], score = pcB$oob_deep),
+  data.frame(source = "patchseq", role = "held-out", group = ps$type[designs$B$query],
+             CellSerial = as.character(ps$CellSerial)[designs$B$query],
+             depth_um = d[designs$B$query], score = pcB$q_deep),
+  data.frame(source = "ours", role = "endpoint", group = our$ep,
+             CellSerial = as.character(our$CellSerial),
+             depth_um = our$SomaDepth, score = our$score))
+scores_out$call  <- as.character(hard_call(scores_out$score))
+scores_out$score <- round(scores_out$score, 3)
+write.csv(scores_out, file.path(res_out, "patchseq_deep_type_scores.csv"),
+          row.names = FALSE, na = "")
+```
+
+```{r}
+#| label: prong2-pca-figure
+#| fig-width: 10
+#| fig-height: 7
+p_pca <- ggplot() +
+  geom_point(data = ref, aes(PC1, PC2), colour = "grey88", size = 1.1, alpha = 0.45) +
+  stat_ellipse(data = our, aes(PC1, PC2, group = ep), type = "norm",
+               colour = "grey40", linetype = 2, linewidth = 0.8) +
+  geom_point(data = our, aes(PC1, PC2, fill = call), shape = 21, size = 2.9,
+             stroke = 0.3, colour = "grey20", alpha = 0.95) +
+  scale_fill_manual(values = cls_cols, drop = FALSE, name = "call") +
+  theme_minimal(base_size = 13) +
+  labs(title = "Endpoint cells coloured by deep-type signature call",
+       subtitle = sprintf("grey = all cells; dashed = endpoint 95%% ellipses; abstention %.3f/%.3f",
+                          1 - ABSTAIN, ABSTAIN),
+       x = "PC1", y = "PC2")
+print(p_pca)
+```
+
+## Wedges: score vs soma depth
+
+Wedge 1: the score of RORB vs FREM3 reference cells at common depth, adjusted for depth. Wedge 2: whether the score identifies e-state 4 beyond soma depth in our cells (AUC, logistic regression).
+
+```{r}
+#| label: wedge-1
+w1 <- data.frame(type  = ifelse(ps$type %in% c("COL22A1", "CARM1P1"), "RORB", ps$type),
+                 depth = d, score = NA_real_)
+w1$score[pcB$train_i]     <- pcB$oob_deep
+w1$score[designs$B$query] <- pcB$q_deep
+w1 <- w1[is.finite(w1$score) & is.finite(w1$depth), ]
+w1$type <- factor(w1$type, levels = c("LAMP5", "GLP2R", "FREM3", "RORB"))
+
+fr <- w1[w1$type %in% c("FREM3", "RORB"), ]
+lo <- max(tapply(fr$depth, droplevels(fr$type), min))
+hi <- min(tapply(fr$depth, droplevels(fr$type), max))
+cs <- fr[fr$depth >= lo & fr$depth <= hi, ]
+cs$type <- droplevels(cs$type)
+cs$is_rorb <- as.integer(cs$type == "RORB")
+cat(sprintf("Common depth support: %.0f-%.0f um\n", lo, hi))
+for (tp in levels(cs$type))
+  cat(sprintf("  %-6s n=%3d | median depth %4.0f um | median score %.2f\n", tp,
+              sum(cs$type == tp), median(cs$depth[cs$type == tp]),
+              median(cs$score[cs$type == tp])))
+mcs <- lm(score ~ depth + is_rorb, cs)
+rorb_p <- summary(mcs)$coefficients["is_rorb", 4]
+rorb_F <- summary(mcs)$coefficients["is_rorb", 3]^2; rorb_df <- df.residual(mcs)
+cat(sprintf("RORB vs FREM3 at matched depth (score ~ depth + type): F(1, %d) = %.1f (p = %.2g)\n",
+            rorb_df, rorb_F, rorb_p))
+```
+
+```{r}
+#| label: wedge-2
+w2 <- data.frame(bursting = as.integer(our$ep == "e-state 4"),
+                 score = our$score, depth = our$SomaDepth)
+w2 <- w2[is.finite(w2$depth), ]
+w2$zscore <- as.numeric(scale(w2$score)); w2$zdepth <- as.numeric(scale(w2$depth))
+auc <- function(p, y) { r <- rank(p); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
+auc_d <- auc(w2$depth, w2$bursting); auc_s <- auc(w2$score, w2$bursting)
+cat(sprintf("n = %d (e-state 4 %d) | AUC: depth alone %.3f, score alone %.3f\n",
+            nrow(w2), sum(w2$bursting), auc_d, auc_s))
+g_sd <- glm(bursting ~ zscore + zdepth, binomial, data = w2)
+co <- summary(g_sd)$coefficients
+cat(sprintf("Joint: OR/SD score %.2f (p = %.2g) | depth p = %.2g\n",
+            exp(co["zscore", 1]), co["zscore", 4], co["zdepth", 4]))
+
+wedge_stats <- data.frame(
+  stat = c("W1_common_support_lo_um", "W1_common_support_hi_um",
+           "W1_n_FREM3", "W1_n_RORB",
+           "W1_rorb_p_depth_adjusted",
+           "W2_n", "W2_auc_depth_alone", "W2_auc_score_alone",
+           "W2_or_per_sd_score", "W2_p_score_joint", "W2_p_depth_joint",
+           "W1_rorb_F_depth_adjusted", "W1_rorb_F_df1", "W1_rorb_F_df2"),
+  value = signif(c(lo, hi, sum(cs$type == "FREM3"), sum(cs$type == "RORB"),
+                   rorb_p,
+                   nrow(w2), auc_d, auc_s,
+                   exp(co["zscore", 1]), co["zscore", 4], co["zdepth", 4],
+                   rorb_F, 1, rorb_df), 6))
+op <- options(scipen = 999)                # fixed decimals in the CSV
+write.csv(wedge_stats, file.path(res_out, "patchseq_wedge_stats.csv"), row.names = FALSE)
+options(op)
+```

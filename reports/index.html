@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rendered reports</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;line-height:1.5;color:#1f2328}
+h1{font-size:1.6rem}h2{font-size:1.15rem;margin-top:2rem}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #d0d7de}
+th{font-weight:600}a{color:#0969da;text-decoration:none}a:hover{text-decoration:underline}
+p.note{color:#59636e;font-size:.95rem}
+</style>
+</head>
+<body>
+<h1>Rendered reports</h1>
+<p>Each report is the rendered form of a notebook under <code>features/</code> or <code>clustering/</code>: one self-contained
+page with the code, the output and the figures. Features are listed under the names used in the
+manuscript; <a href="https://github.com/Raimondo-Lab/human-ephys-development/blob/main/FEATURE_NAMES.md">FEATURE_NAMES.md</a> in the repository gives the matching code names.</p>
+<h2>Subthreshold properties</h2>
+<table><thead><tr><th>Feature</th><th>Human</th><th>Mouse</th></tr></thead><tbody>
+<tr><td>Input resistance</td><td><a href="human/human_analysis_input_resistance.html">report</a></td><td><a href="mouse/mouse_analysis_input_resistance.html">report</a></td></tr>
+<tr><td>Membrane time constant</td><td><a href="human/human_analysis_tau.html">report</a></td><td><a href="mouse/mouse_analysis_tau.html">report</a></td></tr>
+<tr><td>Sag ratio</td><td><a href="human/human_analysis_sag_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_sag_ratio.html">report</a></td></tr>
+<tr><td>Resting Vm</td><td><a href="human/human_analysis_basevm.html">report</a></td><td><a href="mouse/mouse_analysis_basevm.html">report</a></td></tr>
+</tbody></table>
+<h2>Excitability</h2>
+<table><thead><tr><th>Feature</th><th>Human</th><th>Mouse</th></tr></thead><tbody>
+<tr><td>Rheobase</td><td><a href="human/human_analysis_rheobase.html">report</a></td><td><a href="mouse/mouse_analysis_rheobase.html">report</a></td></tr>
+<tr><td>Chronaxie</td><td><a href="human/human_analysis_chronaxie.html">report</a></td><td><a href="mouse/mouse_analysis_chronaxie.html">report</a></td></tr>
+</tbody></table>
+<h2>Action potential waveform</h2>
+<table><thead><tr><th>Feature</th><th>Human</th><th>Mouse</th></tr></thead><tbody>
+<tr><td>Threshold</td><td><a href="human/human_analysis_threshold_by_apnr.html">report</a></td><td><a href="mouse/mouse_analysis_threshold_by_apnr.html">report</a></td></tr>
+<tr><td>Amplitude</td><td><a href="human/human_analysis_amplitude_by_apnr.html">report</a></td><td><a href="mouse/mouse_analysis_amplitude_by_apnr.html">report</a></td></tr>
+<tr><td>Half-width</td><td><a href="human/human_analysis_halfwidth_by_apnr.html">report</a></td><td><a href="mouse/mouse_analysis_halfwidth_by_apnr.html">report</a></td></tr>
+<tr><td>Upstroke</td><td><a href="human/human_analysis_maxdvdt_by_apnr.html">report</a></td><td><a href="mouse/mouse_analysis_maxdvdt_by_apnr.html">report</a></td></tr>
+<tr><td>Downstroke</td><td><a href="human/human_analysis_mindvdt_by_apnr.html">report</a></td><td><a href="mouse/mouse_analysis_mindvdt_by_apnr.html">report</a></td></tr>
+</tbody></table>
+<h2>Action potential stability</h2>
+<table><thead><tr><th>Feature</th><th>Human</th><th>Mouse</th></tr></thead><tbody>
+<tr><td>AP stability index</td><td><a href="human/human_analysis_ap_stability.html">report</a></td><td><a href="mouse/mouse_analysis_ap_stability.html">report</a></td></tr>
+<tr><td>Threshold ratio</td><td><a href="human/human_analysis_thresh_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_thresh_ratio.html">report</a></td></tr>
+<tr><td>Amplitude ratio</td><td><a href="human/human_analysis_amp_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_amp_ratio.html">report</a></td></tr>
+<tr><td>Half-width ratio</td><td><a href="human/human_analysis_halfwidth_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_halfwidth_ratio.html">report</a></td></tr>
+<tr><td>Upstroke ratio</td><td><a href="human/human_analysis_maxdvdt_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_maxdvdt_ratio.html">report</a></td></tr>
+<tr><td>Downstroke ratio</td><td><a href="human/human_analysis_mindvdt_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_mindvdt_ratio.html">report</a></td></tr>
+</tbody></table>
+<h2>Firing properties</h2>
+<table><thead><tr><th>Feature</th><th>Human</th><th>Mouse</th></tr></thead><tbody>
+<tr><td>Burst index</td><td><a href="human/human_analysis_isi_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_isi_ratio.html">report</a></td></tr>
+<tr><td>Local variation</td><td><a href="human/human_analysis_local_variation.html">report</a></td><td><a href="mouse/mouse_analysis_local_variation.html">report</a></td></tr>
+<tr><td>Max firing frequency</td><td><a href="human/human_analysis_max_freq.html">report</a></td><td><a href="mouse/mouse_analysis_max_freq.html">report</a></td></tr>
+<tr><td>Max ISI ratio</td><td><a href="human/human_analysis_max_ratio.html">report</a></td><td><a href="mouse/mouse_analysis_max_ratio.html">report</a></td></tr>
+<tr><td>Early spike proportion</td><td><a href="human/human_analysis_early_spike_proportion.html">report</a></td><td><a href="mouse/mouse_analysis_early_spike_proportion.html">report</a></td></tr>
+</tbody></table>
+<h2>Clustering, Patch-seq and stage comparisons (human)</h2>
+<table><thead><tr><th>Analysis</th><th>Notebook</th><th>Report</th></tr></thead><tbody>
+<tr><td>Clustering and staging</td><td><code>clustering/human_cluster_master.qmd</code></td><td><a href="human/cluster_master.html">report</a></td></tr>
+<tr><td>Patch-seq projection</td><td><code>clustering/patchseq/human_patchseq_master.qmd</code></td><td><a href="human/human_patchseq_master.html">report</a></td></tr>
+<tr><td>Soma depth and age by e-state</td><td><code>features/depth_age/human_analysis_depth_age.qmd</code></td><td><a href="human/human_analysis_depth_age.html">report</a></td></tr>
+<tr><td>Input-output curves by age category and e-state</td><td><code>features/io_curves/human_analysis_io_curves.qmd</code></td><td><a href="human/human_analysis_io_curves.html">report</a></td></tr>
+<tr><td>Resonance by e-state</td><td><code>features/resonance/human_analysis_resonance.qmd</code></td><td><a href="human/human_analysis_resonance.html">report</a></td></tr>
+</tbody></table>
+<p class="note">Notebooks, helpers and tables: <a href="https://github.com/Raimondo-Lab/human-ephys-development">github.com/Raimondo-Lab/human-ephys-development</a>.</p>
+</body>
+</html>

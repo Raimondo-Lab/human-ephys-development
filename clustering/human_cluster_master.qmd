@@ -1,0 +1,1376 @@
+---
+title: "Electrophysiological Clustering & Pseudotime (Human)"
+author: "Matthijs Verhoog"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  html:
+    toc: true
+    code-fold: false
+    self-contained: true
+execute:
+  warning: false
+  message: false
+params:
+  run_stability: false       # SLOW: supercluster bootstrap stability (1000 draws)
+---
+
+# Setup
+
+Loads the packages and helper functions and sets the output folders.
+
+```{r}
+library(tidyverse)
+library(mclust)
+library(ComplexHeatmap)
+library(RColorBrewer)
+library(viridis)
+library(ggnewscale)
+library(vegan)
+library(slingshot)
+library(SingleCellExperiment)
+library(SummarizedExperiment)
+library(here)
+
+source(here::here("R", "functions.R"))
+source(here::here("R", "permanova_donor.R"))   # donor-level permutation tests
+
+# ---- settings ----
+perm_seed         <- 123              # seed of the permutation tests
+n_perm_donor      <- 9999             # donor-level permutations (R/permanova_donor.R)
+n_perm_cells      <- 999              # cell-level permutations (permutest, adonis2)
+posthoc_alpha     <- 0.05             # omnibus P below which the pairwise tests run
+n_pcs_clust       <- 3L               # PCs of the clustering space (GMM, clustCombi, PERMANOVA)
+n_draws_stability <- 1000             # bootstrap draws of the supercluster stability
+n_pcs_sling       <- 10               # PCs slingshot runs on
+sling_df          <- 3                # df of slingshot's smoothing-spline curves
+pt_rank_breaks    <- c(0.25, 0.65)    # continuum cuts on pseudotime rank
+trend_df          <- 5                # df of the feature-trend smoothing splines
+
+feature_name <- "clustering"
+
+# outputs: clustering/results/ and figures/clustering/results/
+fig_dir     <- here::here("figures", feature_name, "results")
+results_dir <- here::here("clustering", "results")
+for (d in c(fig_dir, results_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+# a path relative to the repository root, for messages
+rel_path <- function(p) sub(paste0(here::here(), "/"), "", p, fixed = TRUE)
+cat("Feature set: FeatureSet | outputs -> clustering/results + figures/clustering/results\n")
+```
+
+# Data preparation
+
+Takes the clustering features of the human cells (the FeatureSet column of `data/Vars2cluster.csv`), log-transforms the flagged ones, keeps the complete cells and z-scores each feature.
+
+```{r}
+dat <- load_human_clustering()
+config <- load_clustering_config()
+
+# clustering features: the TRUE rows of the FeatureSet column of data/Vars2cluster.csv
+set_col <- "FeatureSet"
+if (!set_col %in% names(config))
+  stop("data/Vars2cluster.csv must contain a logical '", set_col, "' column.")
+clust_vars <- config$VariableNames[config[[set_col]] == TRUE]
+
+prep <- prep_clustering_matrix(dat, config, set_col = set_col)
+
+data_scaled <- prep$data_scaled
+data_filtered <- dat[prep$complete_rows, ]
+
+all_results <- list()
+all_results$data_scaled <- data_scaled
+all_results$data_filtered <- data_filtered
+
+cat("Feature set: FeatureSet (", length(clust_vars), "variables )\n")
+cat("Observations:", nrow(data_scaled), "\n")
+cat("Features:", ncol(data_scaled), "\n")
+cat("Feature names:", paste(colnames(data_scaled), collapse = ", "), "\n")
+
+# physiological domain of each feature (EphysDomain in data/Vars2cluster.csv)
+domain_map    <- load_domain_map(config)
+domain_levels <- c("Passive properties", "Excitability", "AP waveform",
+                   "AP stability", "Firing properties", "Other")
+domain_colors <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), domain_levels)
+
+# Age-category ordered factor levels used throughout.
+agecat_levels <- c("Infancy", "Childhood", "Adolescence", "Adulthood")
+```
+
+# Dimensionality reduction
+
+## PCA
+
+PCA of the scaled features; the first 3 PCs (`n_pcs_clust`) form the clustering space.
+
+```{r}
+pca_result <- prcomp(data_scaled)
+pca_summary <- summary(pca_result)
+
+explained_variance <- pca_summary$importance[2, ] * 100
+
+pca_data <- as.data.frame(pca_result$x[, 1:n_pcs_clust])
+
+# variance explained per PC; the clustering PCs are those with at least 10% of the variance each
+pca_var_cutoff <- 10
+explained_variance_df <- data.frame(PC = seq_along(explained_variance), Variance = explained_variance)
+explained_variance_df$Cumulative <- cumsum(explained_variance_df$Variance)
+explained_variance_df$Color <- ifelse(explained_variance_df$PC <= n_pcs_clust, "skyblue", "lightgrey")
+
+pca_variance_plot <- ggplot(explained_variance_df[1:15, ], aes(x = PC)) +
+  geom_bar(aes(y = Variance, fill = Color), stat = "identity") +
+  scale_fill_identity() +
+  geom_line(aes(y = Cumulative * max(Variance) / 100), color = "red", linewidth = 1) +
+  geom_point(aes(y = Cumulative * max(Variance) / 100), color = "red", size = 3) +
+  geom_hline(yintercept = pca_var_cutoff, linetype = "dashed", color = "darkgrey") +
+  scale_y_continuous(
+    name = "% Variance Explained",
+    sec.axis = sec_axis(~ . * 100 / max(explained_variance_df$Variance), name = "Cumulative % Variance")
+  ) +
+  scale_x_continuous(breaks = 1:15) +
+  labs(title = "PCA Component Variance Analysis",
+       subtitle = sprintf("Clustering space: PC1-%d (dashed line: %d%% of the variance)", n_pcs_clust, pca_var_cutoff),
+       x = "Principal Component") +
+  theme_minimal() +
+  theme(axis.text.y.right = element_text(color = "red"),
+        axis.title.y.right = element_text(color = "red"))
+print(pca_variance_plot)
+ggsave(file.path(fig_dir, "pca_variance.jpg"),
+       plot = pca_variance_plot, width = 8, height = 6, units = "in", dpi = 300)
+
+all_results$pca$pca_result <- pca_result
+all_results$pca$pca_summary <- pca_summary
+all_results$pca$explained_variance <- explained_variance
+all_results$pca$pca_cut_off <- n_pcs_clust
+all_results$pca$pca_data <- pca_data
+
+cat(sprintf("PCs used for clustering: %d (PCs with at least %d%% of the variance: %d)\n",
+            n_pcs_clust, pca_var_cutoff, sum(explained_variance >= pca_var_cutoff)))
+```
+
+# PERMANOVA
+
+PERMANOVA of age category after soma depth on the clustering PCs, with a test of multivariate dispersion (PERMDISP), each with two P values: from permuting age-category labels among donors (`R/permanova_donor.R`) and among cells (adonis2, permutest). Post hoc pairwise tests between age categories at both levels, each Bonferroni-corrected over the six pairs.
+
+```{r}
+#| label: permanova-pca
+AgeCat     <- data_filtered$AgeCat
+cell_depth <- data_filtered$SomaDepth
+donor      <- data_filtered$SubjectSerial
+
+# age_p, disp_p: donor-level P (n_perm_donor permutations); age_p_cells, disp_p_cells: cell-level P
+# (n_perm_cells permutations)
+run_pca_permanova <- function(npc) {
+  X    <- pca_result$x[, 1:npc, drop = FALSE]
+  d    <- vegdist(X, method = "euclidean")
+  set.seed(perm_seed)
+  disp <- betadisper(d, AgeCat, bias.adjust = TRUE)
+  pt   <- permutest(disp, permutations = n_perm_cells)
+  set.seed(perm_seed)
+  pmv  <- adonis2(X ~ cell_depth + AgeCat, method = "euclidean", permutations = n_perm_cells, by = "terms")
+  pmv_d  <- permanova_perm(X, cell_depth, AgeCat, donor, nperm = n_perm_donor, seed = perm_seed)
+  disp_d <- dispersion_by_donor(X, AgeCat, donor, nperm = n_perm_donor, seed = perm_seed)
+  stopifnot(isTRUE(all.equal(pmv_d$F, pmv$F[2])))   # same statistic, only the null differs
+  data.frame(npc = npc,
+             age_R2 = pmv$R2[2], age_F = pmv$F[2], age_p = pmv_d$p,
+             depth_R2 = pmv$R2[1], resid_R2 = pmv$R2[3],
+             disp_F = pt$tab$F[1], disp_p = disp_d$p,
+             age_p_cells = pmv$`Pr(>F)`[2], disp_p_cells = pt$tab$`Pr(>F)`[1],
+             n_donors = pmv_d$n_donors, n_perm_donor = pmv_d$n_perm)
+}
+pca_perm_df <- run_pca_permanova(n_pcs_clust)
+cat("=== PERMANOVA + dispersion on PCA data (depth + AgeCat); P by donors | by cells ===\n")
+cat(sprintf("PC1-%d: AgeCat R2=%.3f (F=%.2f, p=%.4f | %.4f) | depth R2=%.3f | dispersion F=%.2f p=%.4f | %.4f\n",
+            pca_perm_df$npc, pca_perm_df$age_R2, pca_perm_df$age_F, pca_perm_df$age_p, pca_perm_df$age_p_cells,
+            pca_perm_df$depth_R2, pca_perm_df$disp_F, pca_perm_df$disp_p, pca_perm_df$disp_p_cells))
+write.csv(pca_perm_df, file.path(results_dir, "permanova_pca_npc.csv"), row.names = FALSE)
+# second copy under output/clustering_permanova/
+pool_dir <- here::here("output", "clustering_permanova")
+dir.create(pool_dir, showWarnings = FALSE, recursive = TRUE)
+write.csv(pca_perm_df, file.path(pool_dir, "human_permanova_pca_npc.csv"), row.names = FALSE)
+
+# Post hoc pairwise tests on the clustering PCs when the omnibus P < posthoc_alpha: depth + AgeCat model,
+# labels permuted among donors (every relabeling when there are fewer than n_perm_donor), Bonferroni over
+# the six pairs; p_value_cells from n_perm_cells cell-level permutations, also Bonferroni-corrected.
+X_pc      <- pca_result$x[, 1:n_pcs_clust, drop = FALSE]
+pc_omni_p <- pca_perm_df$age_p
+if (pc_omni_p < posthoc_alpha) {
+  pw_d <- pairwise_perm(X_pc, cell_depth, AgeCat, donor, nperm = n_perm_donor, seed = perm_seed)
+  # cell-level P per pair
+  age_levels <- levels(as.factor(AgeCat))
+  p_cells <- numeric(0)
+  set.seed(perm_seed)
+  for (i in 1:(length(age_levels) - 1)) {
+    for (j in (i + 1):length(age_levels)) {
+      pair_indices <- AgeCat %in% c(age_levels[i], age_levels[j])
+      subset_data  <- X_pc[pair_indices, , drop = FALSE]
+      subset_age   <- AgeCat[pair_indices]
+      subset_depth <- cell_depth[pair_indices]
+      pair_result  <- adonis2(subset_data ~ subset_depth + subset_age,
+                              method = "euclidean", permutations = n_perm_cells, by = "terms")
+      p_cells <- c(p_cells, pair_result$`Pr(>F)`[2])
+    }
+  }
+
+  pairwise_results_pca <- data.frame(
+    Comparison   = pw_d$comparison,
+    F_stat       = pw_d$F,
+    R2           = pw_d$R2,
+    p_value      = pw_d$p,
+    p_bonferroni = pw_d$p_bonferroni,
+    p_value_cells = p_cells,
+    p_bonferroni_cells = pmin(1, p_cells * length(p_cells)),
+    n_donors     = pw_d$n_donors,
+    n_perm_donor = pw_d$n_perm,
+    exact        = pw_d$exact
+  )
+  cat(sprintf("=== Pairwise PERMANOVA on PC1-%d (controlling for cell depth; P by donors | by cells) ===\n",
+              n_pcs_clust))
+  print(pairwise_results_pca)
+}
+```
+
+# Gaussian Mixture Modelling
+
+VVI Gaussian mixtures with 1 to 5 components on the clustering PCs; the component count is the elbow of the BIC curve.
+
+```{r}
+component_grid <- 1:5
+models_to_test <- c("VVI")
+data_to_gmm    <- as.matrix(pca_data)
+
+bic_values <- numeric(length(component_grid))
+for (i in seq_along(component_grid)) {
+  k <- component_grid[i]
+  gmm_model <- Mclust(data_to_gmm, G = k, modelNames = models_to_test)
+  bic_values[i] <- gmm_model$bic
+}
+
+bic_df <- data.frame(
+  Num_Components = component_grid,
+  BIC = bic_values,
+  # normalised BIC: standard BIC (= -mclust BIC, lower = better) over its minimum, so the best model is 1.0
+  BIC_norm = (-bic_values) / min(-bic_values)
+)
+
+# mclust BIC = 2 logL - k log(n), higher = better. Component count: the elbow, the G whose normalised BIC
+# lies farthest below the chord between the first and last grid points.
+nb         <- bic_df$BIC_norm                # 1.0 at best, higher = worse
+gg         <- bic_df$Num_Components
+chord      <- nb[1] + (nb[length(nb)] - nb[1]) * (gg - gg[1]) / (gg[length(gg)] - gg[1])
+selected_G <- gg[which.max(chord - nb)]      # farthest BELOW the chord = the elbow
+cat(sprintf("BIC elbow at G=%d\n", selected_G))
+```
+
+## Final components
+
+Fits the GMM at the selected component count and numbers the components by median age (1 = youngest).
+
+```{r}
+num_components <- selected_G
+cat(sprintf("Final fit uses %d components (BIC elbow).\n", num_components))
+
+gmm_result_raw <- Mclust(data_to_gmm,
+                          G = num_components,
+                          control = emControl(itmax = 100),
+                          modelNames = models_to_test)
+
+# Relabels GMM components by a component map (raw label -> new label), reindexing z, proportions, means and
+# covariances with the inverse map so the object stays consistent for predict() and the saved model.
+reorder_components <- function(gmm_result, component_map) {
+  inv <- order(component_map)
+  gmm_result$classification <- component_map[gmm_result$classification]
+  gmm_result$z              <- gmm_result$z[, inv, drop = FALSE]
+  p <- gmm_result$parameters
+  if (!is.null(p$pro))  p$pro  <- p$pro[inv]
+  if (!is.null(p$mean)) p$mean <- p$mean[, inv, drop = FALSE]
+  v <- p$variance
+  if (!is.null(v$sigma))     v$sigma     <- v$sigma[, , inv, drop = FALSE]
+  if (!is.null(v$cholsigma)) v$cholsigma <- v$cholsigma[, , inv, drop = FALSE]
+  if (!is.null(v$scale)   && length(v$scale)   == length(inv)) v$scale   <- v$scale[inv]
+  if (!is.null(v$sigmasq) && length(v$sigmasq) == length(inv)) v$sigmasq <- v$sigmasq[inv]
+  if (!is.null(v$shape)   && is.matrix(v$shape))               v$shape   <- v$shape[, inv, drop = FALSE]
+  p$variance <- v
+  gmm_result$parameters <- p
+  gmm_result
+}
+
+# Order components by ascending median age (component 1 = youngest ... = oldest).
+med_age_per_component <- tapply(data_filtered$Age, gmm_result_raw$classification, median)
+component_map <- as.integer(rank(med_age_per_component, ties.method = "first"))
+cat("Median age per raw component:", paste(round(med_age_per_component, 1), collapse = ", "),
+    "| age-ordered relabel (old -> new):", paste(component_map, collapse = ", "), "\n")
+
+gmm_result <- reorder_components(gmm_result_raw, component_map = component_map)
+component_assignments <- factor(gmm_result$classification, levels = seq_len(gmm_result$G))
+
+# GMM-component colour palette
+n_components     <- length(unique(component_assignments))
+component_colors <- viridis(n_components)
+names(component_colors) <- 1:n_components
+
+all_results$clust$gmm$num_components <- gmm_result$G
+all_results$clust$gmm$res <- gmm_result
+all_results$clust$gmm$bic <- bic_df
+all_results$clust$gmm$models <- models_to_test
+all_results$clust$gmm$component_assignments <- component_assignments
+```
+
+## Merging clusters - clustCombi
+
+Merges the GMM components hierarchically into clusters by clustCombi's entropy criterion (Baudry et al. 2010), with the number of clusters at the entropy elbow; the clusters are numbered by median age (1 = youngest).
+
+```{r}
+#| label: clustcombi
+# K: the entropy elbow (clustCombiOptim)
+cc   <- clustCombi(object = gmm_result)
+K    <- clustCombiOptim(cc)$numClusters.combi
+cl_K <- cc$classification[[K]]            # per-cell combined label at K clusters
+
+# component -> cluster map: the most frequent merged label within each component
+comp2cl_raw <- sapply(seq_len(gmm_result$G), function(j)
+  as.integer(names(which.max(table(cl_K[gmm_result$classification == j])))))
+
+# Clusters numbered by median age (1 = youngest ... K = oldest), for the cells and the component map;
+# cl_relabel is indexed by name, as clustCombi labels need not be contiguous (e.g. 1, 2, 4, 5).
+cl_age     <- tapply(data_filtered$Age, cl_K, median, na.rm = TRUE)
+cl_relabel <- rank(cl_age, ties.method = "first")              # raw K-label -> age rank (named)
+cluster_assignments <- factor(cl_relabel[as.character(cl_K)], levels = seq_len(K))
+comp2cl    <- cl_relabel[as.character(comp2cl_raw)]            # component (1..G) -> cluster (1..K)
+names(comp2cl) <- seq_len(gmm_result$G)
+
+# Cluster colour palette (Set1), distinct from the viridis components.
+cluster_palette <- c("#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00", "#A65628")
+cluster_colors  <- setNames(cluster_palette[seq_len(K)], seq_len(K))
+
+cat(sprintf("clustCombi merged %d components -> %d clusters.\n", gmm_result$G, K))
+cat("Component -> cluster:",
+    paste(sprintf("%d->%d", seq_along(comp2cl), comp2cl), collapse = "  "), "\n")
+cat("Cluster sizes:",
+    paste(sprintf("%s=%d", names(table(cluster_assignments)),
+                  as.integer(table(cluster_assignments))), collapse = ", "), "\n")
+
+all_results$clust$combi$cc                  <- cc
+all_results$clust$combi$K                   <- K
+all_results$clust$combi$cluster_assignments <- cluster_assignments
+all_results$clust$combi$comp2cl             <- comp2cl
+```
+
+## Supercluster stability (bootstrap)
+
+Bootstrap stability of the two superclusters (`clustering/supercluster_stability.R`, when `run_stability` is set): each draw resamples the cells with replacement, re-scales the features and reruns the PCA, GMM, BIC elbow, clustCombi merge and age ordering, and scores each supercluster of this run's partition against its best-matching cluster of the draw by Jaccard over the cells in the draw.
+
+```{r}
+#| label: supercluster-stability
+#| eval: !expr params$run_stability
+# loads the functions only; the reference is this render's partition
+source(here::here("clustering", "supercluster_stability.R"))
+
+cl_int <- as.integer(as.character(cluster_assignments))
+sc_ref <- list(
+  cellserial = as.character(data_filtered$CellSerial),
+  age        = data_filtered$Age,
+  n          = nrow(data_scaled),
+  n_pcs      = n_pcs_clust,
+  # raw: log-transformed, unscaled features, re-scaled and re-PCA'd in each draw
+  raw        = sweep(sweep(data_scaled, 2, attr(data_scaled, "scaled:scale"), "*"),
+                     2, attr(data_scaled, "scaled:center"), "+"),
+  G          = gmm_result$G,
+  K          = K,
+  component  = as.integer(as.character(component_assignments)),
+  cluster    = cl_int,
+  burst_lab  = max(cl_int),
+  is_burst   = cl_int == max(cl_int)
+)
+
+sc_cores <- max(1L, min(as.integer(Sys.getenv("CORES", "4")),
+                        parallel::detectCores(), na.rm = TRUE))
+sc_res <- run_suite(sc_ref, B = n_draws_stability, cores = sc_cores, out_dir = results_dir)
+all_results$clust$supercluster_stability <- sc_res$summary
+```
+
+# PCA visualisations
+
+A shared age colour scale, and each physiological domain's share of the PC1-3 loadings, which labels the PC axes.
+
+```{r}
+# Continuous age colour scale shared by `pca_age` and the heatmap's Age strip: log-spaced viridis,
+# saturating at AGE_COL_CAP.
+AGE_COL_CAP <- 40                  # years; above this the colour no longer varies
+AGE_TICKS   <- c(2, 12, 20)        # AgeCat boundaries: Infancy | Childhood | Adolescence | Adulthood
+# legend ticks; the two end points make the colour bar span the whole range
+AGE_LEGEND_AT     <- c(1, AGE_TICKS, AGE_COL_CAP)
+AGE_LEGEND_LABELS <- c("1", "2", "12", "20", "40+")
+
+pca_plot_df <- data.frame(
+  PC1 = pca_result$x[, 1],
+  PC2 = pca_result$x[, 2],
+  component = factor(gmm_result$classification),   # GMM mixture component
+  cluster   = cluster_assignments,                 # clustCombi merged cluster
+  Age = all_results$data_filtered$Age,
+  AgeCat = factor(all_results$data_filtered$AgeCat, levels = agecat_levels)
+)
+
+# age-category palette of the feature figures
+agecat_dev_colors <- c("Infancy"     = "#4C145B", "Childhood" = "#466491",
+                       "Adolescence" = "#238B83", "Adulthood" = "#69BC69")
+
+# Domain loading scores on PC1-3:
+#   PC_pct  = sum(loading²) × 100, the share of the PC's unit vector in the domain's features.
+#   PC_sign = sign(Σ polarity-adjusted loading), + = a higher PC score is more mature. Polarity
+#             (Vars2cluster.csv): +1 = a higher value is more mature; -1 = a lower value (e.g. Ri, Tau).
+loadings    <- pca_result$rotation[, 1:3]
+vars_in_pca <- rownames(loadings)
+var_domains <- domain_map[vars_in_pca]
+var_domains[is.na(var_domains)] <- "Other"
+
+# Polarity vector from config; NA -> excluded from the sign.
+polarity_vec <- setNames(config$Polarity, config$VariableNames)
+
+domain_loading_df <- data.frame(
+  Variable = vars_in_pca,
+  Domain   = var_domains,
+  PC1      = loadings[, 1],
+  PC2      = loadings[, 2],
+  PC3      = loadings[, 3]
+) |>
+  dplyr::mutate(
+    Polarity = polarity_vec[Variable],
+    PC1_adj  = PC1 * dplyr::if_else(is.na(Polarity), 0, as.numeric(Polarity)),
+    PC2_adj  = PC2 * dplyr::if_else(is.na(Polarity), 0, as.numeric(Polarity)),
+    PC3_adj  = PC3 * dplyr::if_else(is.na(Polarity), 0, as.numeric(Polarity))
+  )
+
+missing_pol <- domain_loading_df$Variable[is.na(domain_loading_df$Polarity)]
+if (length(missing_pol))
+  message("No polarity defined for PCA variable(s): ",
+          paste(missing_pol, collapse = ", "),
+          " — direction sign uses 0 contribution from these variables.")
+
+domain_summary <- domain_loading_df |>
+  dplyr::group_by(Domain) |>
+  dplyr::summarise(
+    # % of the PC unit vector in this domain's subspace; sum(l²)=1 so these partition 100%.
+    PC1_pct  = sum(PC1^2) * 100,
+    PC2_pct  = sum(PC2^2) * 100,
+    PC3_pct  = sum(PC3^2) * 100,
+    # sign of loading-vector . polarity-vector (+ = higher PC score is more mature/stable).
+    PC1_sign = sign(sum(PC1_adj)),
+    PC2_sign = sign(sum(PC2_adj)),
+    PC3_sign = sign(sum(PC3_adj)),
+    n = dplyr::n(),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(desc(PC1_pct))
+
+cat("=== Domain loading scores (% of PC direction, polarity-adjusted direction) ===\n")
+print(as.data.frame(dplyr::mutate(domain_summary,
+  PC1 = sprintf("%.0f%% %s", PC1_pct, ifelse(PC1_sign > 0, "↑", "↓")),
+  PC2 = sprintf("%.0f%% %s", PC2_pct, ifelse(PC2_sign > 0, "↑", "↓")),
+  PC3 = sprintf("%.0f%% %s", PC3_pct, ifelse(PC3_sign > 0, "↑", "↓"))
+  ) |> dplyr::select(Domain, n, PC1, PC2, PC3)))
+
+# axis label: the PC's variance explained and its two main loading domains with their PCn_pct
+format_domain_label <- function(pct_col, pc_name, var_pct, n_top = 2) {
+  top   <- dplyr::arrange(domain_summary, desc(.data[[pct_col]])) |> dplyr::slice(1:n_top)
+  domain_str <- paste(sprintf("%s %.0f%%", top$Domain, top[[pct_col]]), collapse = ", ")
+  paste0(pc_name, " (", round(var_pct, 1), "% var): ", domain_str)
+}
+
+pc1_lab <- format_domain_label("PC1_pct", "PC1", explained_variance[1])
+pc2_lab <- format_domain_label("PC2_pct", "PC2", explained_variance[2])
+
+# Caption: all domains with their % contribution and polarity-adjusted direction.
+loading_caption <- domain_summary |>
+  dplyr::mutate(label = sprintf(
+    "%s: PC1=%.0f%%%s, PC2=%.0f%%%s, PC3=%.0f%%%s [n=%d]",
+    Domain,
+    PC1_pct, ifelse(PC1_sign > 0, "↑", "↓"),
+    PC2_pct, ifelse(PC2_sign > 0, "↑", "↓"),
+    PC3_pct, ifelse(PC3_sign > 0, "↑", "↓"),
+    n)) |>
+  dplyr::pull(label) |>
+  paste(collapse = " | ")
+loading_caption <- paste("Domain contributions (% of PC direction, polarity-adjusted direction):",
+                         loading_caption)
+```
+
+## PCA coloured by age
+
+PC1-PC2 scatter coloured by age.
+
+```{r}
+pca_age <- ggplot(pca_plot_df, aes(x = PC1, y = PC2, color = Age)) +
+  geom_point(size = 3, alpha = 0.7) +
+  # same log ramp, cap and ticks as the heatmap's Age strip -> one shared colour bar
+  scale_color_viridis_c(trans = "log", breaks = AGE_LEGEND_AT, labels = AGE_LEGEND_LABELS,
+                        limits = c(min(pca_plot_df$Age, na.rm = TRUE), AGE_COL_CAP),
+                        oob = scales::squish) +
+  theme_minimal() +
+  labs(title = "PCA Colored by Age (Log Scale)",
+       x = pc1_lab, y = pc2_lab, color = "Age",
+       caption = loading_caption) +
+  theme(plot.caption = element_text(size = 7, hjust = 0))
+print(pca_age)
+ggsave(file.path(fig_dir, "pca_age.jpg"),
+       plot = pca_age, width = 8, height = 6, units = "in", dpi = 300)
+```
+
+## PCA coloured by age category
+
+PC1-PC2 scatter coloured by age category, with a 95% normal ellipse per category.
+
+```{r}
+pca_agecat <- ggplot(pca_plot_df, aes(x = PC1, y = PC2, color = AgeCat)) +
+  geom_point(size = 3, alpha = 0.7) +
+  stat_ellipse(type = "norm", linetype = 2, linewidth = 0.8) +
+  scale_color_manual(values = agecat_dev_colors) +
+  theme_minimal() +
+  labs(title = "PCA Colored by Age Category",
+       x = pc1_lab, y = pc2_lab, color = "Age Category",
+       caption = loading_caption) +
+  theme(plot.caption = element_text(size = 7, hjust = 0))
+print(pca_agecat)
+ggsave(file.path(fig_dir, "pca_agecat.jpg"),
+       plot = pca_agecat, width = 8, height = 6, units = "in", dpi = 300)
+```
+
+## Components with clustCombi cluster ellipsoids
+
+Cells coloured by GMM component, with a labelled ellipse per clustCombi cluster.
+
+```{r}
+#| label: pca-components-cluster-ellipses
+pca_comp_cluster <- ggplot(pca_plot_df, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = component), size = 3, alpha = 0.75) +
+  scale_color_viridis_d(name = "GMM component") +
+  theme_minimal()
+
+# One ellipse + centroid label per clustCombi cluster (fixed Set1 colours, leaving
+# the component viridis legend untouched).
+for (cl in levels(pca_plot_df$cluster)) {
+  d_cl <- pca_plot_df[pca_plot_df$cluster == cl, ]
+  pca_comp_cluster <- pca_comp_cluster +
+    stat_ellipse(data = d_cl, aes(x = PC1, y = PC2), inherit.aes = FALSE,
+                 type = "norm", linewidth = 1.2, colour = cluster_colors[cl]) +
+    annotate("text", x = mean(d_cl$PC1), y = mean(d_cl$PC2),
+             label = paste("Cluster", cl), colour = cluster_colors[cl],
+             fontface = "bold", size = 4.5)
+}
+
+pca_comp_cluster <- pca_comp_cluster +
+  labs(title = "GMM components with clustCombi cluster ellipsoids",
+       subtitle = sprintf("%d components merged into %d clusters (ellipses)",
+                           nlevels(pca_plot_df$component), nlevels(pca_plot_df$cluster)),
+       x = pc1_lab, y = pc2_lab, caption = loading_caption) +
+  theme(plot.caption = element_text(size = 7, hjust = 0))
+print(pca_comp_cluster)
+ggsave(file.path(fig_dir, "pca_components_cluster_ellipses.jpg"),
+       plot = pca_comp_cluster, width = 8, height = 6, units = "in", dpi = 300)
+```
+
+## Variable loadings on PC1-PC3
+
+Loadings of each feature on PC1-3, grouped by physiological domain.
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+# Per-variable loadings on PC1-PC3, grouped by physiological domain (shared variable order).
+var_order <- domain_loading_df |>
+  arrange(Domain, Variable) |>
+  pull(Variable)
+
+loadings_long <- domain_loading_df |>
+  tidyr::pivot_longer(c(PC1, PC2, PC3), names_to = "PC", values_to = "Loading") |>
+  mutate(Variable = factor(Variable, levels = var_order))
+
+pc_loadings_plot <- ggplot(loadings_long,
+                           aes(x = Variable, y = Loading, fill = Domain)) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ PC, nrow = 1) +
+  geom_hline(yintercept = 0, linewidth = 0.3, color = "grey40") +
+  scale_fill_brewer(palette = "Set2") +
+  theme_minimal() +
+  labs(title = "Variable loadings on PC1-PC3 (grouped by domain)",
+       x = NULL, y = "Loading")
+print(pc_loadings_plot)
+ggsave(file.path(fig_dir, "pca_loadings_pc1_pc3.jpg"),
+       plot = pc_loadings_plot, width = 11, height = 7, units = "in", dpi = 300)
+```
+
+# Slingshot trajectory analysis
+
+## Trajectory anchors
+
+Slingshot runs on the GMM components, from the most infant-enriched component to the two least infant-enriched.
+
+```{r}
+#| label: trajectory-anchors
+components_for_trajectories <- component_assignments
+infant_frac       <- tapply(data_filtered$AgeCat == "Infancy", component_assignments, mean, na.rm = TRUE)
+comp_infant_order <- as.integer(names(sort(infant_frac, decreasing = TRUE)))    # most-infant first
+start_comp <- comp_infant_order[1]                              # origin
+end_comp   <- tail(setdiff(comp_infant_order, start_comp), 2)   # two least infant-enriched = mature fates
+cat(sprintf("Component infant fraction: %s | origin = comp %d | destinations = comp %s\n",
+            paste(sprintf("%s=%.0f%%", names(infant_frac), 100 * infant_frac), collapse = ", "),
+            start_comp, paste(end_comp, collapse = " & ")))
+```
+
+## PCA-based
+
+Slingshot trajectories in PCA space, giving a pseudotime and a principal curve per lineage.
+
+```{r}
+#| label: slingshot
+sce_pca <- SingleCellExperiment(
+  assays = list(counts = t(data_scaled)),
+  reducedDims = list(PCA = pca_result$x[, 1:n_pcs_sling]),
+  colData = DataFrame(Components = components_for_trajectories)
+)
+
+sce_pca <- slingshot(sce_pca,
+                     clusterLabels = "Components",
+                     reducedDim = "PCA",
+                     start.clus = start_comp,
+                     end.clus = end_comp,
+                     allow.breaks = TRUE,
+                     smoother = "smooth.spline",
+                     df = sling_df)
+
+pseudotime_mat_pca <- slingPseudotime(sce_pca)
+curves_pca <- slingCurves(sce_pca)
+
+plots_pca <- list()
+for (i in seq_along(curves_pca)) {
+  pseudotime_sling <- pseudotime_mat_pca[, i]
+  plot_data <- data.frame(
+    PC1 = pca_result$x[, 1],
+    PC2 = pca_result$x[, 2],
+    Pseudotime = pseudotime_sling,
+    Component = factor(components_for_trajectories)
+  )
+
+  curve_data <- data.frame(
+    PC1 = curves_pca[[i]]$s[curves_pca[[i]]$ord, 1],
+    PC2 = curves_pca[[i]]$s[curves_pca[[i]]$ord, 2]
+  )
+
+  p <- ggplot(plot_data, aes(x = PC1, y = PC2)) +
+    geom_point(aes(color = Pseudotime), size = 3) +
+    scale_color_viridis_c() +
+    theme_minimal() +
+    labs(title = paste("Slingshot Trajectory (PCA) - Lineage", i),
+         x = pc1_lab, y = pc2_lab, color = "Pseudotime") +
+    geom_path(data = curve_data, aes(x = PC1, y = PC2),
+              color = "black", size = 1, linetype = "dashed")
+
+  plots_pca[[i]] <- p
+}
+
+print(plots_pca[[1]])
+print(plots_pca[[2]])
+
+for (i in seq_along(plots_pca)) {
+  ggsave(file.path(fig_dir, paste0("slingshot_pca_trajectory_lineage_", i, ".svg")),
+         plot = plots_pca[[i]], width = 8, height = 6, units = "in", dpi = 300)
+  ggsave(file.path(fig_dir, paste0("slingshot_pca_trajectory_lineage_", i, ".jpg")),
+         plot = plots_pca[[i]], width = 8, height = 6, units = "in", dpi = 300)
+}
+```
+
+## E-state assignment from the lineage structure
+
+Four e-states: the bursting supercluster is e-state 4, and the continuum supercluster is cut by rank of the shared pseudotime at 0.25 and 0.65 into e-states 1, 2 and 3. The e-state is added to `data_filtered` as `dev_group`.
+
+```{r}
+#| label: dev-group-assignment
+traj_source <- "supercluster_pt_rank"     # label in the output file names
+dev_levels  <- c("e-state 1", "e-state 2", "e-state 3", "e-state 4")
+
+# slingshot result, and which lineage ends in the bursting component
+sce_sel    <- sce_pca
+pst_sel    <- pseudotime_mat_pca
+curves_sel <- curves_pca
+lin_sel    <- slingLineages(sce_sel)
+burst_comp <- as.integer(names(comp2cl))[comp2cl == max(comp2cl)]
+term_clus  <- vapply(lin_sel, function(l) tail(l, 1L), character(1))
+burst_lin  <- unname(which(term_clus %in% as.character(burst_comp)))
+adult_lin  <- setdiff(seq_along(lin_sel), burst_lin)
+if (length(burst_lin) != 1L) { burst_lin <- length(lin_sel); adult_lin <- setdiff(seq_along(lin_sel), burst_lin) }
+
+# Shared 0-1 pseudotime axis.
+norm01 <- function(v) {
+  r <- range(v, na.rm = TRUE)
+  if (!is.finite(r[1]) || diff(r) == 0) return(v - r[1])
+  (v - r[1]) / diff(r)
+}
+pt_shared <- rowMeans(apply(pst_sel, 2, norm01), na.rm = TRUE)
+
+# Bursting supercluster (clustCombi cluster) vs developmental (non-bursting) supercluster.
+burst_cl      <- max(as.integer(as.character(cluster_assignments)))
+is_burst_cell <- as.integer(as.character(cluster_assignments)) == burst_cl
+dev_idx       <- which(!is_burst_cell)
+
+# continuum supercluster cut by pseudotime rank at 0.25 / 0.65
+pt_dev      <- pt_shared[dev_idx]
+pt_dev_rank <- (rank(pt_dev, ties.method = "first") - 0.5) / length(pt_dev)
+dev_bin     <- cut(pt_dev_rank, breaks = c(-Inf, pt_rank_breaks, Inf),
+                   labels = dev_levels[1:3], include.lowest = TRUE)
+grp <- rep(NA_character_, length(cluster_assignments))
+grp[dev_idx]       <- as.character(dev_bin)
+grp[is_burst_cell] <- "e-state 4"
+dev_group <- factor(grp, levels = dev_levels)
+
+# attach to the per-cell table (same row order as data_scaled / pca_result$x) + stash.
+data_filtered$dev_group              <- dev_group
+all_results$data_filtered$dev_group  <- dev_group
+all_results$dev_groups <- list(
+  source = traj_source, group = dev_group, pt_shared = pt_shared,
+  burst_lineage = burst_lin, adult_lineage = adult_lin)
+
+# --- printout ---------------------------------------------------------------------
+cat("E-states 1-3: the developmental supercluster split by pseudotime rank at 0.25 / 0.65; e-state 4: the bursting supercluster.\n")
+cat(sprintf("  dev supercluster n=%d (pt-rank 0.25/0.65), bursting supercluster n=%d.\n",
+            length(dev_idx), sum(is_burst_cell)))
+print(table(dev_group, useNA = "no"))
+cat(sprintf("Assigned %d / %d cells (100%%).\n", sum(!is.na(dev_group)), length(dev_group)))
+cat("Median age by e-state:\n");        print(round(tapply(data_filtered$Age, dev_group, median, na.rm = TRUE), 1))
+cat("Median pseudotime by e-state:\n"); print(round(tapply(pt_shared,         dev_group, median, na.rm = TRUE), 3))
+```
+
+```{r}
+#| label: dev-group-diagnostic-plot
+# cells in PCA space coloured by e-state, with the slingshot curves, e-state ellipses and numbered centroids
+dev_plot_df <- data.frame(
+  PC1 = pca_result$x[, 1],
+  PC2 = pca_result$x[, 2],
+  Group = dev_group
+)
+# the Figure 3 e-state colours: e-states 1-3 a teal family, e-state 4 burgundy
+dev_group_cols <- c("e-state 1" = "#9fd4cc", "e-state 2" = "#25a6a6",
+                    "e-state 3" = "#007486", "e-state 4" = "#7f1f2c")
+
+# E-state centroids in PCA space, numbered by e-state.
+cen_df <- data.frame(
+  Group = factor(dev_levels, levels = dev_levels),
+  PC1   = as.numeric(tapply(pca_result$x[, 1], dev_group, mean)[dev_levels]),
+  PC2   = as.numeric(tapply(pca_result$x[, 2], dev_group, mean)[dev_levels]),
+  Label = seq_along(dev_levels)
+)
+cen_df <- cen_df[!is.na(cen_df$PC1), ]   # skip any empty group
+
+dev_group_plot <- ggplot(dev_plot_df, aes(PC1, PC2)) +
+  geom_point(aes(color = Group), size = 2, alpha = 0.85) +
+  scale_color_manual(values = dev_group_cols, drop = FALSE) +
+  theme_minimal() +
+  labs(title = "E-states along the slingshot trajectory",
+       x = pc1_lab, y = pc2_lab, color = NULL)
+for (i in seq_along(curves_sel)) {
+  cd <- data.frame(PC1 = curves_sel[[i]]$s[curves_sel[[i]]$ord, 1],
+                   PC2 = curves_sel[[i]]$s[curves_sel[[i]]$ord, 2])
+  dev_group_plot <- dev_group_plot +
+    geom_path(data = cd, aes(PC1, PC2), color = "black", linewidth = 1, linetype = "dashed")
+}
+# per-e-state ellipses marking each e-state's region in PCA space
+dev_group_plot <- dev_group_plot +
+  stat_ellipse(data = dev_plot_df,
+               aes(color = Group), type = "norm", linewidth = 0.9, show.legend = FALSE)
+# overlay numbered centroids: white disc, e-state-coloured ring, e-state number on top
+dev_group_plot <- dev_group_plot +
+  geom_point(data = cen_df, aes(PC1, PC2, color = Group),
+             fill = "white", shape = 21, size = 7, stroke = 2, show.legend = FALSE) +
+  geom_text(data = cen_df, aes(PC1, PC2, label = Label),
+            color = "black", fontface = "bold", size = 3.8)
+print(dev_group_plot)
+ggsave(file.path(fig_dir, paste0("dev_groups_", traj_source, ".svg")),
+       dev_group_plot, width = 8, height = 6, units = "in", dpi = 300)
+ggsave(file.path(fig_dir, paste0("dev_groups_", traj_source, ".jpg")),
+       dev_group_plot, width = 8, height = 6, units = "in", dpi = 300)
+```
+
+## Age category on the PC1 continuum, split per supercluster (heatmap-matched alluvial)
+
+Ribbons from each age category to its cells, ordered along PC1 within each supercluster in the column order and geometry of the component heatmap below, so the figures stack column for column. Ribbons are coloured by e-state.
+
+```{r}
+#| label: alluvial-age-pc1-supercluster
+#| fig-width: 13
+#| fig-height: 3.2
+alvsc <- data.frame(
+  AgeCat = factor(data_filtered$AgeCat, levels = agecat_levels),
+  Stage  = dev_group,
+  PC1    = pca_result$x[, 1],
+  SC     = as.integer(as.character(cluster_assignments)))
+# heatmap block order: developmental (non-bursting) supercluster first, bursting supercluster last
+alvsc$SCorder <- ifelse(alvsc$SC == burst_cl, 2L, 1L)
+alvsc <- alvsc[order(alvsc$SCorder, alvsc$PC1), ]
+
+alvsc_n <- nrow(alvsc)
+
+# ---- composite geometry -------------------------------------------------------------------
+# The two alluvials and the component heatmap stack into one figure, so they share the heatmap's matrix
+# body on its 14 x 8 in canvas (left edge and width, mm) and its 3 mm gap between the superclusters. The
+# heatmap chunk fixes its body width to ALV_BODY_W_MM and reports its position.
+ALV_BODY_LEFT_MM <- 54.476         # left edge of the matrix body on the 14 in canvas
+ALV_BODY_W_MM    <- 173.500        # matrix body width, both slices plus the gap
+ALV_GAP_MM       <- 3              # the heatmap's column_gap
+
+# the gap in cell widths, so it matches the heatmap's 3 mm at ALV_BODY_W_MM
+alvsc_gap <- ALV_GAP_MM / ((ALV_BODY_W_MM - ALV_GAP_MM) / alvsc_n)
+
+Y_AGE_TOP <- 1.00
+Y_AGE_BOT <- 0.88          # the age bar occupies the top 12% of the panel
+# left padding for the row labels, shared with the companion alluvial below
+alvsc_lexp <- 0.145
+
+# Cell tier: one unit per cell in heatmap column order, with the gap inserted between the two
+# supercluster blocks.
+alvsc$b0 <- (seq_len(alvsc_n) - 1) + ifelse(alvsc$SCorder == 2L, alvsc_gap, 0)
+alvsc$b1 <- alvsc$b0 + 1
+alvsc_W  <- alvsc_n + alvsc_gap
+
+# Age tier: four contiguous blocks over the same full width, each stretched by W/n so the blocks stay
+# proportional to their cell counts; within a block, cells keep their cell-tier order.
+alvsc_ord <- order(alvsc$AgeCat, alvsc$b0)
+alvsc$tslot <- NA_real_
+alvsc$tslot[alvsc_ord] <- seq_len(alvsc_n) - 1
+alvsc$t0 <- alvsc$tslot * (alvsc_W / alvsc_n)
+alvsc$t1 <- (alvsc$tslot + 1) * (alvsc_W / alvsc_n)
+
+# One ribbon per cell, logistic easing between the two tiers (the ggalluvial "sigmoid" look).
+alvsc_ns <- 72
+alvsc_u  <- seq(0, 1, length.out = alvsc_ns)   # 0 at the first tier, 1 at the second
+alvsc_k  <- 9
+
+# `flat`: the fraction of the span at each end over which a ribbon runs straight; the sigmoid runs over
+# the middle
+alvsc_ease <- function(flat = 0) {
+  stopifnot(flat >= 0, flat < 0.5)
+  z <- if (flat == 0) alvsc_u else pmin(1, pmax(0, (alvsc_u - flat) / (1 - 2 * flat)))
+  (plogis(alvsc_k * (z - 0.5)) - plogis(-alvsc_k / 2)) /
+    (plogis(alvsc_k / 2) - plogis(-alvsc_k / 2))
+}
+# ~5 mm of straight run at each end, at the 13 x 3.2 in figure size (the panel is ~66 mm per
+# y-unit, and the ribbons span 0.88 of a y-unit).
+alvsc_flat <- 0.086
+
+alvsc_ribbons <- function(e, x0a, x1a, x0b, x1b, yv) data.frame(
+  id    = rep(seq_len(alvsc_n), each = alvsc_ns),
+  y     = rep(yv, times = alvsc_n),
+  xmin  = as.vector(outer(e, seq_len(alvsc_n), function(ee, i) x0a[i] + (x0b[i] - x0a[i]) * ee)),
+  xmax  = as.vector(outer(e, seq_len(alvsc_n), function(ee, i) x1a[i] + (x1b[i] - x1a[i]) * ee)),
+  Stage = rep(alvsc$Stage, each = alvsc_ns))
+
+alvsc_age_rect <- data.frame(
+  AgeCat = factor(agecat_levels, levels = agecat_levels),
+  xmin   = tapply(alvsc$t0, alvsc$AgeCat, min)[agecat_levels],
+  xmax   = tapply(alvsc$t1, alvsc$AgeCat, max)[agecat_levels])
+alvsc_age_rect <- alvsc_age_rect[!is.na(alvsc_age_rect$xmin), ]
+
+alvsc_sc_lab <- do.call(rbind, lapply(sort(unique(alvsc$SCorder)), function(o) {
+  z <- alvsc[alvsc$SCorder == o, ]
+  data.frame(x = (min(z$b0) + max(z$b1)) / 2, lab = paste("Supercluster", unique(z$SC)))
+}))
+
+# legend keys: only the e-states present, in e-state order
+alvsc_stage_keys <- dev_levels[dev_levels %in% as.character(alvsc$Stage)]
+
+alvsc_fig_age <- function(flat = 0) {
+  rib <- alvsc_ribbons(alvsc_ease(flat), alvsc$t0, alvsc$t1, alvsc$b0, alvsc$b1,
+                       Y_AGE_BOT * (1 - alvsc_u))
+  ggplot() +
+    geom_ribbon(data = rib,
+                aes(y = y, xmin = xmin, xmax = xmax, group = id, fill = Stage),
+                orientation = "y", alpha = 0.66) +
+    scale_fill_manual(values = dev_group_cols, limits = alvsc_stage_keys,
+                      name = "E-state", na.translate = FALSE) +
+    ggnewscale::new_scale_fill() +
+    geom_rect(data = alvsc_age_rect,
+              aes(xmin = xmin, xmax = xmax, ymin = Y_AGE_BOT, ymax = Y_AGE_TOP, fill = AgeCat),
+              colour = "grey25", linewidth = 0.3) +
+    scale_fill_manual(values = agecat_dev_colors, limits = agecat_levels, name = "Age category") +
+    geom_text(data = alvsc_age_rect,
+              aes(x = (xmin + xmax) / 2, y = (Y_AGE_BOT + Y_AGE_TOP) / 2, label = AgeCat),
+              colour = "white", fontface = "bold", size = 3.0) +
+    geom_text(data = alvsc_sc_lab, aes(x = x, y = -0.045, label = lab), size = 3.2, vjust = 1) +
+    annotate("text", x = -0.012 * alvsc_W, y = (Y_AGE_BOT + Y_AGE_TOP) / 2,
+             label = "Age category", hjust = 1, size = 3.1, colour = "grey30") +
+    annotate("text", x = -0.012 * alvsc_W, y = 0, label = "Cells along PC1",
+             hjust = 1, vjust = 0, size = 3.1, colour = "grey30") +
+    scale_x_continuous(expand = expansion(mult = c(alvsc_lexp, 0.005))) +
+    scale_y_continuous(expand = expansion(mult = c(0.06, 0.02))) +
+    theme_void(base_size = 11) +
+    theme(legend.position = "right", legend.key.size = grid::unit(4, "mm"),
+          legend.title = element_text(size = 9, face = "bold"),
+          legend.text = element_text(size = 8),
+          plot.margin = margin(3, 3, 3, 3, unit = "mm"))
+}
+
+# ribbons run straight for ~5 mm at both ends
+alluvial_age_pc1_sc_par <- alvsc_fig_age(alvsc_flat)
+print(alluvial_age_pc1_sc_par)
+for (ext in c("jpg", "svg"))
+  ggsave(file.path(fig_dir, paste0("alluvial_age_pc1_supercluster_parallel.", ext)),
+         alluvial_age_pc1_sc_par, width = 13, height = 3.2, units = "in", dpi = 300, bg = "white")
+```
+
+## PC1 continuum to e-state (companion alluvial)
+
+Ribbons from the cells along PC1, in the order and geometry of the figure above, to the four e-states, so this figure stacks under it.
+
+```{r}
+#| label: alluvial-pc1-stage
+#| fig-width: 13
+#| fig-height: 3.2
+Y_STG_BOT <- 0.00
+Y_STG_TOP <- 0.12          # e-state bar occupies the bottom 12%, mirroring the age bar above
+
+# E-state tier: contiguous blocks in dev_levels order over the full width (stretched by W/n, so blocks stay
+# proportional to cell counts); within a block, cells keep their cell-tier order.
+alvsc$StageOrd <- factor(as.character(alvsc$Stage), levels = alvsc_stage_keys)
+alvsc_sord <- order(alvsc$StageOrd, alvsc$b0)
+alvsc$gslot <- NA_real_
+alvsc$gslot[alvsc_sord] <- seq_len(alvsc_n) - 1
+alvsc$g0 <- alvsc$gslot * (alvsc_W / alvsc_n)
+alvsc$g1 <- (alvsc$gslot + 1) * (alvsc_W / alvsc_n)
+
+alvsc_stage_rect <- data.frame(
+  Stage = factor(alvsc_stage_keys, levels = alvsc_stage_keys),
+  xmin  = tapply(alvsc$g0, alvsc$StageOrd, min)[alvsc_stage_keys],
+  xmax  = tapply(alvsc$g1, alvsc$StageOrd, max)[alvsc_stage_keys])
+alvsc_stage_rect <- alvsc_stage_rect[!is.na(alvsc_stage_rect$xmin), ]
+# dark label text on the light e-state fills (e-state 1), white on the rest
+alvsc_stage_rect$lab_col <- ifelse(
+  as.vector(c(0.2126, 0.7152, 0.0722) %*%
+            (grDevices::col2rgb(dev_group_cols[as.character(alvsc_stage_rect$Stage)]) / 255)) > 0.6,
+  "grey15", "white")
+
+alvsc_fig_stage <- function(flat = 0) {
+  # Ribbons run the other way: u = 0 at the cell tier (top), u = 1 at the e-state bar (bottom).
+  rib <- alvsc_ribbons(alvsc_ease(flat), alvsc$b0, alvsc$b1, alvsc$g0, alvsc$g1,
+                       1 - alvsc_u * (1 - Y_STG_TOP))
+  ggplot() +
+    geom_ribbon(data = rib,
+                aes(y = y, xmin = xmin, xmax = xmax, group = id, fill = Stage),
+                orientation = "y", alpha = 0.66) +
+    geom_rect(data = alvsc_stage_rect,
+              aes(xmin = xmin, xmax = xmax, ymin = Y_STG_BOT, ymax = Y_STG_TOP, fill = Stage),
+              colour = "grey25", linewidth = 0.3) +
+    scale_fill_manual(values = dev_group_cols, limits = alvsc_stage_keys,
+                      name = "E-state", na.translate = FALSE) +
+    geom_text(data = alvsc_stage_rect,
+              aes(x = (xmin + xmax) / 2, y = (Y_STG_BOT + Y_STG_TOP) / 2, label = Stage),
+              colour = alvsc_stage_rect$lab_col, fontface = "bold", size = 3.0) +
+    geom_text(data = alvsc_sc_lab, aes(x = x, y = 1.045, label = lab), size = 3.2, vjust = 0) +
+    annotate("text", x = -0.012 * alvsc_W, y = 1, label = "Cells along PC1",
+             hjust = 1, vjust = 1, size = 3.1, colour = "grey30") +
+    annotate("text", x = -0.012 * alvsc_W, y = (Y_STG_BOT + Y_STG_TOP) / 2,
+             label = "E-state", hjust = 1, size = 3.1, colour = "grey30") +
+    scale_x_continuous(expand = expansion(mult = c(alvsc_lexp, 0.005))) +
+    scale_y_continuous(expand = expansion(mult = c(0.02, 0.06))) +
+    theme_void(base_size = 11) +
+    theme(legend.position = "right", legend.key.size = grid::unit(4, "mm"),
+          legend.title = element_text(size = 9, face = "bold"),
+          legend.text = element_text(size = 8),
+          plot.margin = margin(3, 3, 3, 3, unit = "mm"))
+}
+
+# ribbons run straight for ~5 mm at both ends
+alluvial_pc1_stage_par <- alvsc_fig_stage(alvsc_flat)
+print(alluvial_pc1_stage_par)
+for (ext in c("jpg", "svg"))
+  ggsave(file.path(fig_dir, paste0("alluvial_pc1_stage_parallel.", ext)),
+         alluvial_pc1_stage_par, width = 13, height = 3.2, units = "in", dpi = 300, bg = "white")
+```
+
+## Component heatmap — PC1 continuum, annotated by e-state
+
+Z-scored features of every cell: columns grouped by supercluster (bursting last) and ordered by PC1, annotated by e-state, PC1 and age; rows grouped by physiological domain and ordered within a domain by their Spearman correlation with age.
+
+```{r}
+#| label: heatmap-supercluster-continuum
+#| fig-width: 14
+#| fig-height: 8
+dat_cont <- all_results$data_scaled
+
+cont_df <- data.frame(
+  idx     = seq_len(nrow(dat_cont)),
+  PC1     = pca_result$x[, 1],
+  Age     = all_results$data_filtered$Age,
+  Cluster = factor(cluster_assignments),
+  Stage   = dev_group                    # e-state
+)
+
+col_order_cont <- unlist(lapply(levels(cont_df$Cluster), function(cl) {
+  rows_cl <- which(cont_df$Cluster == cl)
+  rows_cl[order(cont_df$PC1[rows_cl])]
+}))
+
+dat_cont_ord <- dat_cont[col_order_cont, ]
+ann          <- cont_df[col_order_cont, ]
+
+# Column split: one block per supercluster (the bursting supercluster sits at the back)
+col_split <- factor(
+  paste("Supercluster", as.character(ann$Cluster)),
+  levels = paste("Supercluster", levels(cont_df$Cluster))
+)
+
+# Row ordering: domain + within-domain age-effect
+feat_names_c   <- colnames(dat_cont_ord)
+feat_dom_c     <- factor(domain_map[feat_names_c], levels = domain_levels)
+feat_dom_c[is.na(feat_dom_c)] <- "Other"
+feat_dom_c     <- droplevels(feat_dom_c)
+
+feat_age_cor_c <- sapply(feat_names_c, function(v)
+  cor(dat_cont[, v], data_filtered$Age, method = "spearman", use = "pairwise.complete.obs"))
+
+feat_row_ord_c <- unlist(lapply(levels(feat_dom_c), function(d) {
+  idx <- which(feat_dom_c == d)
+  idx[order(feat_age_cor_c[idx])]
+}))
+feat_dom_ord_c     <- feat_dom_c[feat_row_ord_c]
+feat_age_cor_ord_c <- feat_age_cor_c[feat_row_ord_c]
+
+mat_cont <- t(dat_cont_ord)[feat_row_ord_c, ]
+
+# Colour scales: one diverging ramp for the Z-score matrix, the PC1 strip and the Age.cor annotation.
+# petrol-white-burgundy, the poles of the Figure 3 heatmap
+div_cols <- c("#0d798b", "white", "#942f3e")
+
+# Age strip on the log scale and cap of `pca_age`, so one colour bar serves both; colorRamp2 gives ages
+# above the cap the top colour.
+age_rng       <- c(min(ann$Age, na.rm = TRUE), AGE_COL_CAP)   # youngest age to the cap
+age_breaks    <- exp(seq(log(age_rng[1]), log(age_rng[2]), length.out = 64))
+age_col       <- circlize::colorRamp2(age_breaks, viridis(64))
+age_legend_at <- AGE_LEGEND_AT
+
+# the diverging ramp saturates at the Z_CLIP_Q quantile of |z|, symmetric about 0
+Z_CLIP_Q      <- 0.95
+z_lim         <- as.numeric(stats::quantile(abs(mat_cont), Z_CLIP_Q, na.rm = TRUE))
+z_col         <- circlize::colorRamp2(c(-z_lim, 0, z_lim), div_cols)
+pc1_col       <- circlize::colorRamp2(c(min(ann$PC1), 0, max(ann$PC1)), div_cols)
+age_cor_col_c <- circlize::colorRamp2(c(-1, 0, 1), div_cols)
+
+# Top annotation: e-state + PC1 + Age
+ha_cont <- HeatmapAnnotation(
+  `E-state` = ann$Stage,
+  PC1   = ann$PC1,
+  Age   = ann$Age,
+  col = list(`E-state` = dev_group_cols,
+             PC1   = pc1_col,
+             Age   = age_col),
+  annotation_name_side = "left",
+  show_legend = TRUE,
+  # ticks at round ages; without this the legend labels the raw log-spaced breaks
+  annotation_legend_param = list(
+    Age = list(at = age_legend_at, labels = AGE_LEGEND_LABELS))
+)
+row_ann_c <- rowAnnotation(
+  Domain  = feat_dom_ord_c,
+  Age.cor = feat_age_cor_ord_c,
+  col = list(Domain  = domain_colors[levels(feat_dom_ord_c)],
+             Age.cor = age_cor_col_c),
+  show_legend = TRUE
+)
+
+ht_cont <- Heatmap(
+  mat_cont,
+  col                   = z_col,
+  # fixed matrix body width, shared with the alluvials above
+  width                 = grid::unit(ALV_BODY_W_MM, "mm"),
+  top_annotation        = ha_cont,
+  left_annotation       = row_ann_c,
+  column_split          = col_split,
+  column_gap            = grid::unit(ALV_GAP_MM, "mm"),
+  row_split             = feat_dom_ord_c,
+  cluster_rows          = FALSE,
+  cluster_row_slices    = FALSE,
+  row_title_rot         = 0,
+  row_gap               = grid::unit(2, "mm"),
+  cluster_columns       = FALSE,
+  cluster_column_slices = FALSE,
+  show_column_names     = FALSE,
+  name                  = "Z-score",
+  column_title_gp       = grid::gpar(fontsize = 10)
+)
+
+draw(ht_cont)
+
+# reports the matrix body's left edge and width against the ALV_* constants
+local({
+  tmp <- tempfile(fileext = ".svg")
+  svglite::svglite(tmp, width = 14, height = 8); draw(ht_cont)
+  vps <- grid::grid.ls(viewports = TRUE, grobs = TRUE, print = FALSE)$name
+  sl  <- unique(grep("heatmap_body_1_[0-9]+$", vps, value = TRUE))
+  pos <- t(vapply(sl, function(v) {
+    grid::seekViewport(v)
+    c(left  = as.numeric(grid::convertX(grid::deviceLoc(grid::unit(0, "npc"),
+                                                        grid::unit(0, "npc"))$x, "mm")),
+      width = grid::convertWidth(grid::unit(1, "npc"), "mm", valueOnly = TRUE))
+  }, numeric(2)))
+  dev.off(); unlink(tmp)
+  pos <- pos[order(pos[, "left"]), , drop = FALSE]
+  l <- min(pos[, "left"]); w <- max(pos[, "left"] + pos[, "width"]) - l
+  cat(sprintf("matrix body: left %.3f mm (const %.3f), width %.3f mm (const %.3f)%s\n",
+              l, ALV_BODY_LEFT_MM, w, ALV_BODY_W_MM,
+              if (abs(l - ALV_BODY_LEFT_MM) > 0.5 || abs(w - ALV_BODY_W_MM) > 0.5)
+                "  <-- DRIFTED, update the ALV_* constants" else ""))
+})
+
+# svglite writes labels as <text> elements
+ht_stem <- "component_heatmap_pc1_continuum_warm_sat_p95"
+svglite::svglite(file.path(fig_dir, paste0(ht_stem, ".svg")), width = 14, height = 8)
+draw(ht_cont); dev.off()
+jpeg(file.path(fig_dir, paste0(ht_stem, ".jpg")), width = 14, height = 8, units = "in", res = 300)
+draw(ht_cont); dev.off()
+```
+
+## E-state proportion vs age
+
+Proportion of each e-state across age, from per-e-state Gaussian kernel densities over age, weighted by cell count and renormalised to sum to one at each age.
+
+```{r}
+#| label: kde-composition
+# Stacked composition by per-group kernel density over age: bandwidth = Sheather-Jones over all cells
+# x `smooth`, each group weighted by its cell count, renormalised per age; cells without a group or a
+# finite age are dropped.
+kde_composition <- function(group, age, levels, smooth = 2, n_grid = 200) {
+  keep  <- !is.na(group) & is.finite(age)
+  group <- factor(as.character(group[keep]), levels = levels); age <- age[keep]
+  ag    <- seq(min(age), max(age), length.out = n_grid)
+  bw    <- tryCatch(stats::density(age, bw = "SJ")$bw, error = function(e) stats::bw.nrd0(age))
+  dens  <- sapply(levels, function(s) {
+    a <- age[group == s]
+    if (length(a) < 2) return(rep(0, n_grid))
+    d <- stats::density(a, bw = bw * smooth, n = n_grid, from = min(age), to = max(age))
+    stats::approx(d$x, d$y, xout = ag)$y * length(a)   # x n = size-weighted
+  })
+  data.frame(age   = rep(ag, length(levels)),
+             prop  = as.vector(sweep(dens, 1, rowSums(dens), "/")),
+             group = factor(rep(levels, each = n_grid), levels = levels))
+}
+
+# Age-axis breaks of the composition stream.
+age_breaks_stream <- seq(0, ceiling(max(data_filtered$Age) / 5) * 5, by = 5)
+```
+
+```{r}
+#| label: devstage-proportion-age
+#| fig-width: 15
+#| fig-height: 5
+dev_stream_smooth <- 2.25   # bandwidth multiplier (x Sheather-Jones)
+stream_dev <- kde_composition(dev_group, data_filtered$Age, dev_levels, smooth = dev_stream_smooth)
+
+p_stream_dev <- ggplot(stream_dev, aes(x = age, y = prop, fill = group)) +
+  geom_area(position = "stack") +
+  scale_fill_manual(values = dev_group_cols, name = "E-state") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_x_continuous(breaks = age_breaks_stream) +
+  theme_minimal() + theme(legend.position = "right") +
+  labs(title = "E-state proportion across age (kernel-density composition)",
+       x = "Age (years)", y = "Proportion")
+print(p_stream_dev)
+ggsave(file.path(fig_dir, "devstage_proportion_age.jpg"),
+       plot = p_stream_dev, width = 15, height = 5, units = "in", dpi = 300)
+ggsave(file.path(fig_dir, "devstage_proportion_age.svg"),
+       plot = p_stream_dev, width = 15, height = 5, units = "in", dpi = 300)
+```
+
+## Feature trends along pseudotime
+
+Scaled features against normalised pseudotime per lineage, with loess trends; the per-cell values and a smoothing-spline trend per feature and lineage are written to CSV.
+
+```{r}
+#| label: feature-trend-helpers
+# panel order, five per row: passive and excitability, AP waveform, AP ratios, firing (Chronaxie left out)
+trend_order <- intersect(c("Ri", "Tau", "SagRatio", "Rheobase", "BaseVm",
+                           "Thresh01", "Amplitude01", "Halfwidth01", "MaxDvdt01", "MinDvdt01",
+                           "threshRatio", "ampRatio", "halfwidthRatio", "maxdvdtRatio", "mindvdtRatio",
+                           "IsiRatio", "LocalVariation", "MaxFreq", "MaxRatio", "EarlySpikeProportion"),
+                         colnames(data_scaled))
+
+plot_feature_trends_combined <- function(data_scaled, pseudotime_mat,
+                                         normalize = TRUE, feature_order = NULL, ncol = NULL) {
+  base_df <- data_scaled %>%
+    as.data.frame() %>%
+    mutate(row_id = row_number())
+  if (!is.null(feature_order)) base_df <- base_df[, c(feature_order, "row_id")]
+
+  if (normalize) {
+    pseudotime_norm <- pseudotime_mat %>%
+      as.data.frame() %>%
+      mutate(across(everything(),
+                    ~ if (all(is.na(.))) {
+                      .
+                    } else {
+                      (. - min(., na.rm = TRUE)) /
+                        (max(., na.rm = TRUE) - min(., na.rm = TRUE))
+                    }))
+  } else {
+    pseudotime_norm <- pseudotime_mat
+  }
+
+  data_long <- base_df %>%
+    mutate(
+      Pseudotime1 = pseudotime_norm[, 1],
+      Pseudotime2 = pseudotime_norm[, 2],
+      is_shared = !is.na(pseudotime_norm[, 1]) & !is.na(pseudotime_norm[, 2])
+    ) %>%
+    pivot_longer(cols = -c(Pseudotime1, Pseudotime2, row_id, is_shared),
+                 names_to = "Feature", values_to = "Value") %>%
+    pivot_longer(cols = c(Pseudotime1, Pseudotime2),
+                 names_to = "PseudotimeType", values_to = "Pseudotime") %>%
+    filter(!is.na(Pseudotime)) %>%
+    mutate(Lineage = if_else(PseudotimeType == "Pseudotime1",
+                             "Lineage 1", "Lineage 2"))
+  if (!is.null(feature_order))
+    data_long$Feature <- factor(data_long$Feature, levels = feature_order)
+
+  ggplot(data_long, aes(x = Pseudotime, y = Value)) +
+    geom_point(aes(color = if_else(is_shared, "Shared", Lineage)),
+               alpha = 0.4, stroke = 0) +
+    geom_smooth(aes(color = Lineage), method = "loess", span = 0.75,
+                se = FALSE) +
+    facet_wrap(~Feature, scales = "free_y", ncol = ncol) +
+    scale_color_manual(values = c(
+      "Lineage 1" = "#007486",
+      "Lineage 2" = "#7f1f2c",
+      "Shared" = "grey50"
+    )) +
+    theme_minimal() +
+    labs(title = paste0("Combined Feature Trends Along ",
+                        if (normalize) "Normalized " else "",
+                        "Pseudotime"),
+         x = if (normalize) "Normalized Pseudotime" else "Pseudotime",
+         y = "Scaled Value",
+         color = "Category")
+}
+```
+
+```{r}
+#| label: feature-trends-export
+feature_trends_pca_combined <- plot_feature_trends_combined(
+  data_scaled, pseudotime_mat_pca,
+  feature_order = trend_order, ncol = 5)
+print(feature_trends_pca_combined)
+ggsave(filename = file.path(fig_dir, "feature_trends_pca_combined.svg"),
+       plot = feature_trends_pca_combined,
+       width = 15, height = 11, units = "in", dpi = 300)
+ggsave(filename = file.path(fig_dir, "feature_trends_pca_combined.jpg"),
+       plot = feature_trends_pca_combined,
+       width = 15, height = 11, units = "in", dpi = 300)
+
+# per-cell scaled features and min-max-normalised pseudotime per lineage
+ft_ptn <- apply(pseudotime_mat_pca, 2, function(v) { r <- range(v, na.rm = TRUE); (v - r[1]) / diff(r) })
+ft_out <- data.frame(CellSerial = data_filtered$CellSerial,
+                     as.data.frame(data_scaled)[, trend_order],
+                     pt1_norm = ft_ptn[, 1], pt2_norm = ft_ptn[, 2],
+                     is_shared = as.integer(!is.na(pseudotime_mat_pca[, 1]) & !is.na(pseudotime_mat_pca[, 2])),
+                     dev_group = as.character(dev_group), check.names = FALSE)
+write.csv(ft_out, file.path(results_dir, "human_feature_trends.csv"), row.names = FALSE)
+
+# smoothing-spline trend per feature and lineage (the smoother slingshot uses for its curves)
+ft_grid <- seq(0, 1, length.out = 100); ft_cv <- list(); ft_k <- 0
+for (ft_f in trend_order) for (ft_L in 1:2) {
+  ft_ok <- !is.na(ft_ptn[, ft_L]) & !is.na(ft_out[[ft_f]])
+  if (sum(ft_ok) < 5) next
+  ft_ss <- smooth.spline(ft_ptn[ft_ok, ft_L], ft_out[[ft_f]][ft_ok], df = trend_df)
+  ft_k <- ft_k + 1
+  ft_cv[[ft_k]] <- data.frame(feature = ft_f, lineage = ft_L, x = ft_grid, y = predict(ft_ss, ft_grid)$y)
+}
+write.csv(do.call(rbind, ft_cv), file.path(results_dir, "human_feature_trends_curves.csv"), row.names = FALSE)
+```
+
+# Save results
+
+Saves the results object and the projection models (scaling and PCA rotation) that map new data into this PCA space.
+
+```{r}
+out_dir <- results_dir
+saveRDS(all_results, file.path(out_dir, "clustering_results.rds"))
+
+# Projection models for mapping simulated or other new data into the same space:
+#   1. log-transform the LogTransform vars, then
+#      scale(center = proj$scale_center, scale = proj$scale_sd)
+#   2. PCA:  sweep(scaled, 2, proj$pca_center) %*% proj$pca_rotation
+projection_models <- list(
+  scale_center    = attr(data_scaled, "scaled:center"),
+  scale_sd        = attr(data_scaled, "scaled:scale"),
+  pca_rotation    = pca_result$rotation,
+  pca_center      = pca_result$center,
+  pca_cut_off     = n_pcs_clust
+)
+saveRDS(projection_models, file.path(out_dir, "projection_models.rds"))
+
+cat("Clustering results saved to ", rel_path(results_dir), "/\n", sep = "")
+cat("Projection models saved to ", rel_path(file.path(results_dir, "projection_models.rds")), "\n", sep = "")
+cat("Figures saved to ", rel_path(fig_dir), "/\n", sep = "")
+```
+
+## Export summary statistics
+
+Writes the per-cell table with PC scores, GMM component, cluster, e-state and pseudotime (`human_cluster_data.csv`), the slingshot curves, the variance explained, the loadings and the pairwise PERMANOVA table.
+
+```{r}
+#| label: export-results
+old_scipen <- getOption("scipen")
+options(scipen = 999)
+
+data_export <- data_filtered |>
+  mutate(
+    # PCA scores (rows align with data_filtered)
+    PC1 = pca_result$x[, 1],
+    PC2 = pca_result$x[, 2],
+    PC3 = pca_result$x[, 3],
+    GMM_Component = as.integer(component_assignments),
+    GMM_Cluster   = as.integer(cluster_assignments),
+    # Combined Slingshot pseudotime (mean over lineages) as a developmental axis.
+    Pseudotime = rowMeans(pseudotime_mat_pca, na.rm = TRUE),
+    # Per-lineage Slingshot pseudotime (PCA trajectory); NA where a cell is off that branch.
+    Pseudotime_lineage1 = pseudotime_mat_pca[, 1],
+    Pseudotime_lineage2 = pseudotime_mat_pca[, 2]
+  )
+
+write.csv(data_export, file.path(out_dir, "human_cluster_data.csv"),
+          row.names = FALSE, na = "")
+
+cat("Exported", nrow(data_export), "complete records with PCA coordinates",
+    "and GMM component + cluster assignments to",
+    rel_path(file.path(results_dir, "human_cluster_data.csv")), "\n")
+
+# slingshot principal curves in PCA space, one row per curve vertex in curve order
+slingshot_curves_pca <- do.call(rbind, lapply(seq_along(curves_pca), function(i) {
+  cv <- curves_pca[[i]]
+  s  <- cv$s[cv$ord, , drop = FALSE]
+  data.frame(lineage = i, order = seq_len(nrow(s)),
+             PC1 = s[, 1], PC2 = s[, 2], PC3 = s[, 3])
+}))
+write.csv(slingshot_curves_pca, file.path(out_dir, "slingshot_pca_curves.csv"),
+          row.names = FALSE, na = "")
+cat("Exported slingshot PCA curve coordinates (", length(curves_pca), "lineages) to",
+    rel_path(file.path(results_dir, "slingshot_pca_curves.csv")), "\n")
+
+# variance explained per PC
+write.csv(data.frame(PC = seq_along(explained_variance),
+                     Variance = as.numeric(explained_variance)),
+          file.path(out_dir, "pca_explained_variance.csv"), row.names = FALSE)
+cat("Exported PCA variance explained to", rel_path(file.path(results_dir, "pca_explained_variance.csv")), "\n")
+
+# PC1-3 loadings per feature, with physiological domain and polarity
+write.csv(domain_loading_df[, c("Variable", "Domain", "Polarity", "PC1", "PC2", "PC3")],
+          file.path(out_dir, "pca_loadings.csv"), row.names = FALSE, na = "")
+cat("Exported PC1-PC3 variable loadings to", rel_path(file.path(results_dir, "pca_loadings.csv")), "\n")
+
+if (exists("pairwise_results_pca")) {
+  write.csv(mutate(pairwise_results_pca, across(where(is.numeric), as.numeric)),
+            file.path(out_dir, "pairwise_permanova_pca.csv"),
+            row.names = FALSE)
+  # second copy under output/clustering_permanova/ (pool_dir, chunk permanova-pca)
+  write.csv(mutate(pairwise_results_pca, across(where(is.numeric), as.numeric)),
+            file.path(pool_dir, "human_pairwise_permanova.csv"),
+            row.names = FALSE)
+  cat("\n=== Pairwise PERMANOVA (PCA data) ===\n")
+  print(pairwise_results_pca)
+}
+options(scipen = old_scipen)
+```

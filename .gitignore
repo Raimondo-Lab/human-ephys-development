@@ -1,0 +1,35 @@
+# Cell-level data are not part of this release; the manifest and the public crosswalk are tracked.
+data/*.csv
+!data/MANIFEST.csv
+!data/Human_barzo_dandi_crosswalk.csv
+
+# Fitted model objects are written by the notebooks and released with the data.
+models/**/*.rds
+
+# Bootstrap, MATLAB and Slurm working folders, figures, and the suite's runs
+hpc_boot/boot_res/
+hpc_boot/processed_boot_res/
+hpc_boot/matlab_out/
+hpc_boot/slurm/
+hpc_boot/sbatch/*_manifest.csv
+sherpa/output/
+figures/
+
+# Render artefacts (reports are collected in reports/ by render_all.R)
+features/**/*.html
+*_files/
+*_cache/
+.quarto/
+
+# R / RStudio
+.Rproj.user/
+.Rhistory
+.RData
+*.Rproj
+
+# renv (the lockfile is tracked, the library is local)
+renv/library/
+renv/staging/
+renv/local/
+renv/cellar/
+renv/sandbox/
